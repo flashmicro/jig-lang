@@ -1,0 +1,18 @@
+(import "../lib/json.jig")
+
+(test parse-roundtrip
+  (begin
+    (let v (unwrap (json-parse "[1, 2, 3]")))
+    (assert-eq v (array 1 2 3))))
+
+(test kind
+  (begin
+    (assert-eq (json-kind (array 1 2)) "arr")
+    (assert-eq (json-kind "hi") "str")
+    (assert-eq (json-kind (map "a" 1)) "map")
+    (assert-eq (json-kind 5) "scalar")))
+
+(test dumps-inline
+  (begin
+    (assert-eq (dumps-inline (array 1 2 3)) "[1, 2, 3]")
+    (assert-eq (dumps-inline (map "a" 1 "b" 2)) "{\"a\": 1, \"b\": 2}")))

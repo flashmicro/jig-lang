@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 导入全模块（无第三方依赖）
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'src'); \
+            import parse, check, codegen, vm, loader, cli, run, dump, fsbackend, errors"
+
+      - name: 静态诊断（标准库与测试套件均 0 诊断）
+        run: |
+          set -euo pipefail
+          for f in lib/*.jig tests/*.jig; do
+            python3 src/cli.py "$f"
+          done
+
+      - name: 测试套件（run.py --test 全部通过）
+        run: |
+          set -euo pipefail
+          for f in tests/*.jig; do
+            python3 src/run.py --test "$f"
+          done

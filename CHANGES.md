@@ -1,5 +1,21 @@
 # Jig 变更记录
 
+## v0.53：测试套件与最小 CI
+
+把已有测试机制落成可执行用例资产，并加一条无第三方依赖的 CI。
+
+### 新增
+- `tests/` 测试套件：math/string/array/map/float-math/fmt/json 七库核心函数 + result/enum/match 核心语义、固定种子复现、MemFS 隔离，共 8 个用例文件、41 条断言用例。
+- `.github/workflows/ci.yml`：Python 3.12，依次跑全模块导入、`lib/`+`tests/` 静态 0 诊断、`--test` 套件全绿。
+
+### 改动文件
+- README.md（目录表、`--test` 用法、测试与确定性小节）
+- design-v0.1.md 补第 26 节
+- 新增 tests/*.jig、.github/workflows/ci.yml
+
+### 校验
+- 8 个测试文件 cli 均 0 诊断；`--test` 41 用例 failed=0；全模块导入通过。
+
 ## v0.52：state / encode 类结构化 detail 细化
 
 为 `state`（取值/时序约束）与 `encode`（编解码/解析）两类运行时错误补可机读 detail 字段，对齐 type/handle/bounds/undefined 既有约定。

@@ -1,0 +1,30 @@
+(import "../lib/string.jig")
+
+(test join
+  (assert-eq (join ", " (array "a" "b" "c")) "a, b, c"))
+
+(test repeat
+  (assert-eq (repeat "ab" 3) "ababab"))
+
+(test slice
+  (assert-eq (str-slice "hello" 1 4) "ell"))
+
+(test index
+  (begin
+    (assert-eq (str-index "hello" "ll") 2)
+    (assert-eq (str-index "hello" "z") -1)))
+
+(test replace
+  (assert-eq (str-replace "a-b-c" "-" "_") "a_b_c"))
+
+(test count
+  (assert-eq (str-count "banana" "a") 3))
+
+(test pad
+  (begin
+    (assert-eq (str-pad-left "7" 3 "0") "007")
+    (assert-eq (str-pad-right "ab" 4 "-") "ab--")
+    (assert-eq (str-pad-num 42 5) "00042")))
+
+(test lines
+  (assert-eq (str-lines "a\nb\nc") (array "a" "b" "c")))

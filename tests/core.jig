@@ -1,0 +1,40 @@
+(test result-ok
+  (begin
+    (let r (ok 42))
+    (assert-eq (is-ok r) true)
+    (assert-eq (unwrap r) 42)))
+
+(test result-err
+  (begin
+    (let r (err "boom"))
+    (assert-eq (is-ok r) false)))
+
+(test match-result
+  (begin
+    (let r (ok 7))
+    (let s (match r (ok v) (* v 2) (err e) 0))
+    (assert-eq s 14)))
+
+(enum Color (red) (green) (blue))
+
+(test enum-match
+  (begin
+    (let c (green))
+    (let s (match c (red) 0 (green) 1 (blue) 2))
+    (assert-eq s 1)))
+
+(enum Shape (point) (circle r: float) (rect w: float h: float))
+
+(test enum-payload
+  (begin
+    (let s (circle 3.0))
+    (let d (match s (point) 0.0 (circle r) r (rect w h) (+ w h)))
+    (assert-eq d 3.0)))
+
+(test seed-deterministic
+  (begin
+    (rand-seed 42)
+    (let a (rand-int 1 1000))
+    (rand-seed 42)
+    (let b (rand-int 1 1000))
+    (assert-eq a b)))

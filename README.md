@@ -9,6 +9,8 @@
 | --- | --- |
 | `src/` | 编译器全链路：解析 → 签名检查 → facts dump → 字节码生成 → VM 解释器 → 多文件链接 → CLI / 执行入口；含可注入 FS 后端（宿主 / 内存测试隔离） |
 | `lib/` | 通用标准库：`math` / `string` / `array` / `map` / `fmt` / `json` / `float-math` |
+| `tests/` | 测试套件：`(test ...)` 用例，`run.py --test` 逐条独立 VM 运行 |
+| `.github/workflows/` | CI：导入检查、静态 0 诊断、测试套件全绿 |
 | `design-v0.1.md` | 设计草案 |
 
 ## 快速上手
@@ -21,6 +23,9 @@ python3 src/cli.py <源文件.jig>
 
 # 编译并执行 main（可传参数）
 python3 src/run.py <源文件.jig> [参数 ...]
+
+# 跑文件内全部 (test ...) 用例，逐条隔离并输出结构化结果
+python3 src/run.py --test <源文件.jig>
 ```
 
 最小示例：
@@ -59,6 +64,13 @@ python3 src/run.py <源文件.jig> [参数 ...]
 
 - `cli.py` 输出 facts，含静态目录 `diagnostic_errors`（编译期 `E_*` 码）与 `runtime_errors`（运行时类别码）；本次具体诊断在 `diagnostics`，运行时错误在 `run.py` stderr / `--test` 结果中以 `jig/runtime-error` 对象给出。
 - 两类码的主题对照索引见 `design-v0.1.md` §24；运行时 detail 约定：`type` 带 `expected/found`，`bounds` 带 `index/length`，`handle` 带 `handle_id`，`undefined` 带 `name/key`；`state` 带 `constraint` 及取值（`lo/hi/allowed/got/value/shift/limit/count` 等），`encode` 带 `format` 与 `stage`（详见 §25）。
+
+## 测试与确定性
+
+- **测试块**：顶层 `(test <name> (begin (assert-eq a b) ...))`；断言原语 `assert-eq` 比较两值，不等即抛结构化运行时错误。用例存于 `tests/`，`run.py --test <文件>` 逐条执行并输出 `jig/test-results`（`total` / `failed` / 每条 `asserts`）。
+- **隔离与可复现**：每条用例在独立 VM 中运行——固定随机种子、独立步数与调用帧、注入内存文件系统 `MemFS`；用例互不污染、不读写宿主磁盘，同一输入两次结果一致。
+- **确定性注入**：VM 构造支持 `clock`（虚拟时钟，注入后 `sleep-ms` 只推进时钟不真实睡眠）、`seed`（随机种子）、`fs`（`HostFS` 真实磁盘 / `MemFS` 内存后端）；`--test` 路径默认固定种子 + `MemFS`。
+- **CI**：`.github/workflows/ci.yml` 在官方 Python 3.12 环境依次跑全模块导入、`lib/` 与 `tests/` 静态 0 诊断、测试套件全绿；项目无第三方依赖。
 
 ## 标准库
 

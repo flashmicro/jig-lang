@@ -1,0 +1,13 @@
+(needs fs-read fs-write)
+
+(test memfs-roundtrip
+  (begin
+    (let w (write-file "probe.txt" "hello"))
+    (assert-eq (is-ok w) true)
+    (let r (read-file "probe.txt"))
+    (assert-eq (unwrap r) "hello")))
+
+(test memfs-isolated-empty
+  (begin
+    (let r (read-file "absent.txt"))
+    (assert-eq (is-ok r) false)))

@@ -1,0 +1,26 @@
+(import "../lib/float-math.jig")
+(import "../lib/fmt.jig")
+
+(test abs-neg-sign
+  (begin
+    (assert-eq (fabs -3.5) 3.5)
+    (assert-eq (fneg 2.0) -2.0)
+    (assert-eq (fsign -2.0) -1.0)
+    (assert-eq (fsign 0.0) 0.0)
+    (assert-eq (fsign 2.0) 1.0)))
+
+(test min-max
+  (begin
+    (assert-eq (fmin 3.0 5.0) 3.0)
+    (assert-eq (fmax 3.0 5.0) 5.0)))
+
+(test power-hypot
+  (begin
+    (assert-eq (fpow 2.0 3.0) 8.0)
+    (assert-eq (hypot 3.0 4.0) 5.0)))
+
+(test fmt
+  (begin
+    (assert-eq (fmt-fixed 2.5 1) "2.5")
+    (assert-eq (pct 0.5) "50.00%")
+    (assert-eq (as-float 3.5) 3.5)))

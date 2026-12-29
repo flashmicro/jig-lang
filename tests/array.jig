@@ -1,0 +1,39 @@
+(import "../lib/math.jig")
+(import "../lib/array.jig")
+
+(test sum-avg
+  (begin
+    (let xs (array 1 2 3 4))
+    (assert-eq (sum xs) 10)
+    (assert-eq (avg xs) 2.5)))
+
+(test max-min
+  (begin
+    (let xs (array 3 7 2 9 4))
+    (assert-eq (max-of xs) 9)
+    (assert-eq (min-of xs) 2)))
+
+(test reverse
+  (assert-eq (arr-reverse (array 1 2 3)) (array 3 2 1)))
+
+(test slice
+  (assert-eq (arr-slice (array 1 2 3 4 5) 1 4) (array 2 3 4)))
+
+(test index-of
+  (begin
+    (let xs (array "a" "b" "c"))
+    (assert-eq (arr-index-of xs "b") 1)
+    (assert-eq (arr-index-of xs "z") -1)))
+
+(test map-filter-reduce
+  (begin
+    (let xs (array 1 2 3 4))
+    (let doubled (arr-map (lambda (x: int) -> int (* x 2)) xs))
+    (assert-eq doubled (array 2 4 6 8))
+    (let evens (arr-filter (lambda (x: int) -> bool (is-even x)) xs))
+    (assert-eq evens (array 2 4))
+    (let total (arr-reduce (lambda (acc: int) (x: int) -> int (+ acc x)) 0 xs))
+    (assert-eq total 10)))
+
+(test join
+  (assert-eq (arr-join ", " (array 1 2 3)) "1, 2, 3"))

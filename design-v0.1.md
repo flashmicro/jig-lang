@@ -505,3 +505,19 @@ literal       ::= int | "-" int | "true" | "false" | "unit"
 - 闭包捕获失败（自由变量不在当前作用域）改归 `undefined`，detail 带 `name`；原 state 兜底仅作用于未显式归类的同类残留。
 - 类型不符与取值约束拆开：同一参数先判类型（不符走 `type`，带 `expected`/`found`），再判非负等取值约束（违例走 `state`，带 `constraint`/`value`）。典型点：`sleep-ms`、`fmt-float`。
 - result 侧 `err` 字符串消息、宿主外部失败（ffi-call/ffi-buf、未知指令、步数上限）维持 `runtime`，不并入本批 detail 约定。
+
+## 26. v0.53：测试套件与最小 CI
+
+把已有测试机制落成可执行资产，并加一条无第三方依赖的 CI，消除"无测试用例、无 CI 证据"的工程化短板。
+
+### 26.1 测试套件（`tests/`）
+
+- 顶层 `(test <name> <body>)` 由 codegen 生成为 `$test_<name>` 函数；断言原语 `assert-eq` 比较两值，不等即抛结构化运行时错误并记入 `vm.asserts`。
+- `run.py --test` 逐条跑用例：每条独立 VM，固定 `seed=0`、独立步数与调用帧、注入 `MemFS`；输出 `jig/test-results`（`total` / `failed` / 每条 `asserts`），有失败退出码 1。
+- 覆盖范围：标准库七模块（math/string/array/map/float-math/fmt/json）核心函数，以及核心语义——`result`（ok/err/is-ok/unwrap/match 穷尽）、`enum` 无载荷与多载荷变体、match 分派、固定种子可复现、MemFS 读写往返与缺键隔离。
+
+### 26.2 CI（`.github/workflows/ci.yml`）
+
+- 触发：push / PR 到 `main`；环境 ubuntu-latest + Python 3.12，无 `pip install`。
+- 三步：全模块导入；`lib/` 与 `tests/` 经 `cli.py` 静态 0 诊断；`tests/` 经 `run.py --test` 全绿。任一非零退出码即失败。
+- 运行时错误归类/码表仍以 facts 目录与 §24/§25 约定为准；致命运行时错误不进入 result 的 `err` 侧，故不在套件中断言抛错分支。

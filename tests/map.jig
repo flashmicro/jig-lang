@@ -1,0 +1,33 @@
+(import "../lib/map.jig")
+
+(test get-has
+  (begin
+    (let m (map "a" 1 "b" 2))
+    (assert-eq (map-get m "a") 1)
+    (assert-eq (map-has m "b") true)
+    (assert-eq (map-has m "z") false)))
+
+(test count-empty
+  (begin
+    (let m (map "a" 1))
+    (assert-eq (map-count m) 1)
+    (assert-eq (map-is-empty m) false)
+    (assert-eq (map-is-empty (map)) true)))
+
+(test get-or
+  (begin
+    (let m (map "a" 1))
+    (assert-eq (map-get-or m "a" 9) 1)
+    (assert-eq (map-get-or m "z" 9) 9)))
+
+(test merge
+  (begin
+    (let a (map "x" 1 "y" 2))
+    (let b (map "y" 20 "z" 30))
+    (let c (map-merge a b))
+    (assert-eq (map-get c "x") 1)
+    (assert-eq (map-get c "y") 20)
+    (assert-eq (map-get c "z") 30)))
+
+(test keys-sorted
+  (assert-eq (map-keys-sorted (map "b" 2 "a" 1 "c" 3)) (array "a" "b" "c")))
