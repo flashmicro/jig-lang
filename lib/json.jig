@@ -1,0 +1,174 @@
+;; lib/json.jig JSON 缩进输出（json-stringify 只给紧凑串，这里重排成 json.dumps(indent=2) 的同一份字节）
+;;
+;; 做法：先 json-stringify 得到紧凑串，再按 json.dumps(indent=2, ensure_ascii=False) 的规则重排：
+;;   字符串内部原样透传（跟踪反斜杠转义与引号结束）；
+;;   字符串外部：{ [ 后换行缩进 +1，} ] 前换行缩进 -1，, 换行，: 补一个空格；空对象/空数组压成 {} / []。
+;; 这样输出的字节与 Python json.dumps(v, ensure_ascii=False, indent=2) 一致，可直接逐行 diff。
+
+(import "string.jig")
+(import "array.jig")
+
+(fn spaces (n: int) -> string
+  (repeat "  " n))
+
+(fn peek (s: string) (i: int) -> string
+  (if (lt (+ i 1) (strlen s)) (str-at s (+ i 1)) ""))
+
+(fn pretty (compact: string) -> string
+  (let out "")
+  (let depth 0)
+  (let in-str false)
+  (let esc false)
+  (let i 0)
+  (let n (strlen compact))
+  (while (lt i n)
+    (begin
+      (let ch (str-at compact i))
+      (let was-str in-str)
+      ;; 1) 字符串内部：原样透传，只更新转义/结束状态
+      (if was-str
+          (begin
+            (let out (concat out ch))
+            (if esc
+                (begin (let esc false) unit)
+                (if (eq ch "\\")
+                    (begin (let esc true) unit)
+                    (if (eq ch "\"")
+                        (begin (let in-str false) unit)
+                        unit))))
+          unit)
+      ;; 2) 字符串外部：结构字符决定换行与缩进
+      (if was-str
+          unit
+          (if (eq ch "\"")
+              (begin (let in-str true) (let out (concat out ch)) unit)
+              (if (eq ch "{")
+                  (if (eq (peek compact i) "}")
+                      (begin (let out (concat out "{}")) (let i (+ i 1)) unit)
+                      (begin
+                        (let depth (+ depth 1))
+                        (let out (concat out "{\n"))
+                        (let out (concat out (spaces depth)))
+                        unit))
+                  (if (eq ch "}")
+                      (begin
+                        (let depth (- depth 1))
+                        (let out (concat out "\n"))
+                        (let out (concat out (spaces depth)))
+                        (let out (concat out "}"))
+                        unit)
+                      (if (eq ch "[")
+                          (if (eq (peek compact i) "]")
+                              (begin (let out (concat out "[]")) (let i (+ i 1)) unit)
+                              (begin
+                                (let depth (+ depth 1))
+                                (let out (concat out "[\n"))
+                                (let out (concat out (spaces depth)))
+                                unit))
+                          (if (eq ch "]")
+                              (begin
+                                (let depth (- depth 1))
+                                (let out (concat out "\n"))
+                                (let out (concat out (spaces depth)))
+                                (let out (concat out "]"))
+                                unit)
+                              (if (eq ch ",")
+                                  (begin
+                                    (let out (concat out ",\n"))
+                                    (let out (concat out (spaces depth)))
+                                    unit)
+                                  (if (eq ch ":")
+                                      (begin (let out (concat out ": ")) unit)
+                                      (begin (let out (concat out ch)) unit)))))))))
+      (let i (+ i 1))))
+  out)
+
+;; 等价 json.dumps(v, ensure_ascii=False, indent=2)
+;; v0.30 起走 json-dumps-indent 原语：pretty 的逐字符实现语义正确但太慢（每行约 4800 条解释器语句），
+;; 保留 pretty 作为纯 Jig 参考实现，正式路径改用 C 层。
+(fn dumps (v: any) -> string
+  (json-dumps-indent v 2))
+
+;; 等价 json.dumps(v, ensure_ascii=False)：单行，且保留默认分隔符 ", " 与 ": "
+;; （json-stringify 给的是最紧凑形态；主库 tasks.jsonl 每行用的是带空格那版，故单独补一条）
+(fn dumps-inline (v: any) -> string
+  (json-dumps v))
+
+;; 纯 Jig 参考实现（保留，不再被 dumps 调用）
+(fn dumps-inline-slow (v: any) -> string
+  (let compact (unwrap (json-stringify v)))
+  (let out "")
+  (let in-str false)
+  (let esc false)
+  (let i 0)
+  (let n (strlen compact))
+  (while (lt i n)
+    (begin
+      (let ch (str-at compact i))
+      (let was-str in-str)
+      (if was-str
+          (begin
+            (let out (concat out ch))
+            (if esc
+                (begin (let esc false) unit)
+                (if (eq ch "\\")
+                    (begin (let esc true) unit)
+                    (if (eq ch "\"")
+                        (begin (let in-str false) unit)
+                        unit))))
+          (if (eq ch "\"")
+              (begin (let in-str true) (let out (concat out ch)) unit)
+              (if (eq ch ",")
+                  (begin (let out (concat out ", ")) unit)
+                  (if (eq ch ":")
+                      (begin (let out (concat out ": ")) unit)
+                      (begin (let out (concat out ch)) unit)))))
+      (let i (+ i 1))))
+  out)
+
+;; ---- sort_keys 支持（等价 json.dumps(..., sort_keys=True)）----
+;;
+;; Jig 的 map 保插入序，json-stringify 也按插入序输出；Python 的 sort_keys=True 则按键名
+;; 升序输出。所以做法是：递归重建一棵"键已按键名升序插入"的新树，再走 dumps-inline。
+;; 类型判定靠紧凑 JSON 的首字符：{ → map、[ → array、" → 字符串、其余 → 标量。
+
+;; 递归排序能保持值语义（不修改入参）
+(fn json-kind (v: any) -> string
+  (let s (unwrap (json-stringify v)))
+  (let c (str-at s 0))
+  (if (eq c "{") "map"
+    (if (eq c "[") "arr"
+      (if (eq c "\"") "str" "scalar"))))
+
+;; 只用于把 if 两分支的类型统一成 any
+(fn json-as-any (v: any) -> any v)
+
+(fn json-sort-arr (v: any) -> any
+  (let out (array))
+  (let i 0)
+  (while (lt i (arr-len v))
+    (begin
+      (let w (push out (json-sort-keys (index v i))))
+      (let i (+ i 1))))
+  out)
+
+;; 键名升序重建字典（字符串键按码位序，与 Python 的 str 排序一致）
+(fn json-sort-keys (v: any) -> any
+  (let k (json-kind v))
+  (if (eq k "map")
+      (json-as-any
+        (begin
+          (let ks (sort-string (map-keys v)))
+          (let out (map))
+          (let i 0)
+          (while (lt i (arr-len ks))
+            (begin
+              (let key (to-string (index ks i)))
+              (let w (map-set out key (json-sort-keys (map-get v key))))
+              (let i (+ i 1))))
+          out))
+      (if (eq k "arr") (json-as-any (json-sort-arr v)) (json-as-any v))))
+
+;; 等价 json.dumps(v, ensure_ascii=False, sort_keys=True)：单行，默认分隔符 ", " 与 ": "
+(fn dumps-sorted (v: any) -> string
+  (dumps-inline (json-sort-keys v)))

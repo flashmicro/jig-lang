@@ -1,0 +1,175 @@
+;; lib/array.jig 数组工具（仅用内置原语；切片/反转/查找均钳制或返回 -1）
+;; 返回类型写 any 的原因：`(array)` 空字面量推断为 array<unit>，泛型 T 构建不出来；
+;; 调用侧按下标取出的元素照旧是 any，需 to-string / to-int 窄化。
+
+;; 整数数组求和
+(fn sum (xs: (array int)) -> int
+  (let i 0)
+  (let acc 0)
+  (while (lt i (arr-len xs))
+    (begin
+      (let acc (+ acc (index xs i)))
+      (let i (+ i 1))))
+  acc)
+
+;; 整数数组均值（空数组得 0.0）
+(fn avg (xs: (array int)) -> float
+  (let n (arr-len xs))
+  (if (eq n 0)
+      (to-float 0)
+      (div (to-float (sum xs)) (to-float n))))
+
+;; 最大值（空数组得 0）
+(fn max-of (xs: any) -> int
+  (let n (arr-len xs))
+  (let slot (array 0))
+  (if (lt 0 n) (arr-set slot 0 (index xs 0)) unit)
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (if (lt (to-int (index slot 0)) (to-int (index xs i)))
+          (arr-set slot 0 (index xs i))
+          unit)
+      (let i (+ i 1))))
+  (to-int (index slot 0)))
+
+;; 最小值（空数组得 0）
+(fn min-of (xs: any) -> int
+  (let n (arr-len xs))
+  (let slot (array 0))
+  (if (lt 0 n) (arr-set slot 0 (index xs 0)) unit)
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (if (lt (to-int (index xs i)) (to-int (index slot 0)))
+          (arr-set slot 0 (index xs i))
+          unit)
+      (let i (+ i 1))))
+  (to-int (index slot 0)))
+
+;; 首次出现下标，找不到 -1
+(fn arr-index-of (xs: any) (x: any) -> int
+  (let n (arr-len xs))
+  (let slot (array -1))
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (if (eq (index slot 0) -1)
+          (if (eq (index xs i) x) (arr-set slot 0 i) unit)
+          unit)
+      (let i (+ i 1))))
+  (to-int (index slot 0)))
+
+;; 取 [start, end)，两端钳制
+(fn arr-slice [T] (xs: (array T)) (start: int) (end: int) -> (array T)
+  (let n (arr-len xs))
+  (let i (if (lt start 0) 0 start))
+  (let j (if (lt n end) n end))
+  (let out (array))
+  (while (lt i j)
+    (begin
+      (let w (push out (index xs i)))
+      (let i (+ i 1))))
+  out)
+
+;; 反转（返回新数组）
+(fn arr-reverse [T] (xs: (array T)) -> (array T)
+  (let i (to-int (- (arr-len xs) 1)))
+  (let out (array))
+  (while (ge i 0)
+    (begin
+      (let w (push out (index xs i)))
+      (let i (- i 1))))
+  out)
+
+;; 整数数组升序（插入排序，返回新数组；不改入参）
+(fn sort-int [T] (xs: (array T)) -> (array T)
+  (let n (arr-len xs))
+  (let out (array))
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (let v (to-int (index xs i)))
+      (let w (push out v))
+      (let j (to-int (- (arr-len out) 1)))     ;; v 当前所在下标
+      (while (lt 0 j)
+        (begin
+          (let k (to-int (- j 1)))
+          (let prev (to-int (index out k)))
+          (if (lt v prev)
+              (begin
+                (arr-set out j prev)
+                (arr-set out k v))
+              unit)
+          (let j (if (lt v prev) k 0))))
+      (let i (+ i 1))))
+  out)
+
+;; 字符串数组升序（按码位字典序，依赖 str-compare）
+(fn sort-string [T] (xs: (array T)) -> (array T)
+  (let n (arr-len xs))
+  (let out (array))
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (let v (to-string (index xs i)))
+      (let w (push out v))
+      (let j (to-int (- (arr-len out) 1)))
+      (while (lt 0 j)
+        (begin
+          (let k (to-int (- j 1)))
+          (let prev (to-string (index out k)))
+          (if (lt (str-compare v prev) 0)
+              (begin
+                (arr-set out j prev)
+                (arr-set out k v))
+              unit)
+          (let j (if (lt (str-compare v prev) 0) k 0))))
+      (let i (+ i 1))))
+  out)
+
+;; 任意元素数组按 sep 拼成字符串（元素走 to-string）
+(fn arr-join (sep: string) (xs: any) -> string
+  (let i 0)
+  (let acc "")
+  (while (lt i (arr-len xs))
+    (begin
+      (let acc (if (eq i 0)
+                   (concat acc (to-string (index xs i)))
+                   (concat (concat acc sep) (to-string (index xs i)))))
+      (let i (+ i 1))))
+  acc)
+
+;; ---- 高阶函数（v0.19）：函数值走 (call f ...)，形参用 func 类型标注 ----
+
+;; 逐元素映射：T 进 U 出，返回类型跟着 lambda 走（v0.23 起不再一律 any）
+(fn arr-map [T U] (f: (func (T) -> U)) (xs: (array T)) -> (array U)
+  (let i 0)
+  (let out (array))
+  (while (lt i (arr-len xs))
+    (begin
+      (let w (push out (call f (index xs i))))
+      (let i (+ i 1))))
+  out)
+
+;; 保留谓词为真的元素；元素类型原样保留
+(fn arr-filter [T] (f: (func (T) -> bool)) (xs: (array T)) -> (array T)
+  (let i 0)
+  (let out (array))
+  (while (lt i (arr-len xs))
+    (begin
+      (if (call f (index xs i))
+          (let w (push out (index xs i)))
+          unit)
+      (let i (+ i 1))))
+  out)
+
+;; 左折叠：f(acc, elem) -> acc；init 的类型即结果类型
+(fn arr-reduce [T U] (f: (func (U T) -> U)) (init: U) (xs: (array T)) -> U
+  (let i 0)
+  (let acc init)
+  (while (lt i (arr-len xs))
+    (begin
+      (let acc (call f acc (index xs i)))
+      (let i (+ i 1))))
+  acc)

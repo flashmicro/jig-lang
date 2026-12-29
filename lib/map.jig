@@ -1,0 +1,58 @@
+;; lib/map.jig 字典工具（依赖 array.jig 的排序；遍历靠内置 map-keys）
+(import "array.jig")
+
+;; 键数量
+(fn map-count (m: any) -> int
+  (arr-len (map-keys m)))
+
+;; 空字典判定
+(fn map-is-empty (m: any) -> bool
+  (eq (arr-len (map-keys m)) 0))
+
+;; 值数组（顺序与 map-keys 一致，即插入序）
+(fn map-values (m: any) -> any
+  (let ks (map-keys m))
+  (let out (array))
+  (let i 0)
+  (while (lt i (arr-len ks))
+    (begin
+      (let w (push out (map-get m (index ks i))))
+      (let i (+ i 1))))
+  out)
+
+;; 有则取，无则给默认值
+(fn map-get-or (m: any) (k: string) (dflt: any) -> any
+  (if (map-has m k) (map-get m k) dflt))
+
+;; 浅合并：b 的同名键覆盖 a（返回新字典，不改入参）
+(fn map-merge (a: any) (b: any) -> any
+  (let out (map))
+  (let ka (map-keys a))
+  (let i 0)
+  (while (lt i (arr-len ka))
+    (begin
+      (let w1 (map-set out (index ka i) (map-get a (index ka i))))
+      (let i (+ i 1))))
+  (let kb (map-keys b))
+  (let j 0)
+  (while (lt j (arr-len kb))
+    (begin
+      (let w2 (map-set out (index kb j) (map-get b (index kb j))))
+      (let j (+ j 1))))
+  out)
+
+;; 键升序（确定化输出时用；依赖 sort-string）
+(fn map-keys-sorted (m: any) -> any
+  (sort-string (map-keys m)))
+
+;; 按键升序输出 "k=v" 行（键值对日志/快照）
+(fn map-dump-lines (m: any) -> any
+  (let ks (map-keys-sorted m))
+  (let out (array))
+  (let i 0)
+  (while (lt i (arr-len ks))
+    (begin
+      (let k (to-string (index ks i)))
+      (let w (push out (concat k (concat "=" (to-string (map-get m k))))))
+      (let i (+ i 1))))
+  out)

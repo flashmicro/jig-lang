@@ -1,0 +1,84 @@
+;; lib/string.jig 字符串工具（仅用内置原语；无外部依赖）
+;; 约定：切片/查找类函数对越界一律钳制，不抛错；找不到返回 -1。
+
+;; 用 sep 连接字符串数组
+(fn join (sep: string) (xs: (array string)) -> string
+  (let i 0)
+  (let acc "")
+  (while (lt i (arr-len xs))
+    (begin
+      (let acc (if (eq i 0)
+                   (concat acc (index xs i))
+                   (concat (concat acc sep) (index xs i))))
+      (let i (+ i 1))))
+  acc)
+
+;; 重复 s 共 n 次（n<=0 得空串）
+(fn repeat (s: string) (n: int) -> string
+  (let i 0)
+  (let acc "")
+  (while (lt i n)
+    (begin
+      (let acc (concat acc s))
+      (let i (+ i 1))))
+  acc)
+
+;; 取 [start, end) 区间；两端自动钳制到 [0, strlen]
+(fn str-slice (s: string) (start: int) (end: int) -> string
+  (let n (strlen s))
+  (let i (if (lt start 0) 0 start))
+  (let j (if (lt n end) n end))
+  (let acc "")
+  (while (lt i j)
+    (begin
+      (let acc (concat acc (str-at s i)))
+      (let i (+ i 1))))
+  acc)
+
+;; 子串首次出现位置（空 needle 得 0，找不到得 -1）
+(fn str-index (s: string) (needle: string) -> int
+  (let n (strlen s))
+  (let m (strlen needle))
+  (let slot (array -1))
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (if (eq (index slot 0) -1)
+          (if (le (+ i m) n)
+              (if (eq (str-slice s i (+ i m)) needle)
+                  (arr-set slot 0 i)
+                  unit)
+              unit)
+          unit)
+      (let i (+ i 1))))
+  (to-int (index slot 0)))
+
+;; 字面替换（from 为空则原样返回；不解释正则，要正则用 re-replace）
+(fn str-replace (s: string) (from: string) (to: string) -> string
+  (if (eq (strlen from) 0)
+      s
+      (join to (str-split s from))))
+
+;; 出现次数（空 needle 得 0）
+(fn str-count (s: string) (needle: string) -> int
+  (if (eq (strlen needle) 0)
+      0
+      (- (arr-len (str-split s needle)) 1)))
+
+;; 左侧补齐到 width（ch 为填充串，通常给一位字符）
+(fn str-pad-left (s: string) (width: int) (ch: string) -> string
+  (let n (strlen s))
+  (if (ge n width) s (concat (repeat ch (- width n)) s)))
+
+;; 右侧补齐到 width
+(fn str-pad-right (s: string) (width: int) (ch: string) -> string
+  (let n (strlen s))
+  (if (ge n width) s (concat s (repeat ch (- width n)))))
+
+;; 整数左补零到 width（日志/编号常用）
+(fn str-pad-num (n: int) (width: int) -> string
+  (str-pad-left (to-string n) width "0"))
+
+;; 按换行切成行数组（保留空行；末尾换行会多出一个空串，需要时先 str-trim-end）
+(fn str-lines (s: string) -> (array string)
+  (str-split s "\n"))

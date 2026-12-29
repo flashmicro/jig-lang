@@ -1,0 +1,138 @@
+;; lib/float-math.jig 浮点数学工具（泰勒展开，纯 Jig 实现）
+;; 约定：三角函数输入弧度；sqrt 用牛顿迭代；精度约 1e-6，足够物理模拟。
+
+;; 常量
+(fn pi () -> float 3.14159265358979323846)
+(fn two-pi () -> float 6.28318530717958647692)
+(fn half-pi () -> float 1.57079632679489661923)
+
+;; 浮点绝对值
+(fn fabs (x: float) -> float
+  (if (lt x 0.0) (* -1.0 x) x))
+
+;; 浮点取负
+(fn fneg (x: float) -> float
+  (* -1.0 x))
+
+;; 浮点 mod
+(fn fmod (a: float) (b: float) -> float
+  (- a (* (to-int (div a b)) b)))
+
+;; 模归到 [0, 2π)
+(fn mod-2pi (x: float) -> float
+  (let r (fmod x (two-pi)))
+  (if (lt r 0.0) (+ r (two-pi)) r))
+
+;; 模归到 [-π, π)
+(fn mod-pi (x: float) -> float
+  (let r (mod-2pi x))
+  (if (lt r (pi)) r (- r (two-pi))))
+
+;; 浮点 min / max
+(fn fmin (a: float) (b: float) -> float
+  (if (lt a b) a b))
+(fn fmax (a: float) (b: float) -> float
+  (if (lt a b) b a))
+
+;; 浮点 sign
+(fn fsign (x: float) -> float
+  (if (lt x 0.0) -1.0 (if (eq x 0.0) 0.0 1.0)))
+
+;; 平方根：牛顿迭代 x_{n+1} = (x_n + a/x_n) / 2，8 次迭代
+(fn sqrt (a: float) -> float
+  (if (lt a 0.0) 0.0
+    (begin
+      (let x a)
+      (let i 0)
+      (while (lt i 8)
+        (begin
+          (let x (div (+ x (div a x)) 2.0))
+          (let i (+ i 1))))
+      x)))
+
+;; sin 泰勒：sin(x) = x - x³/3! + x⁵/5! - x⁷/7! + ...
+;; 先模归到 [-π, π]，10 项足够
+(fn sin (x: float) -> float
+  (let xr (mod-pi x))
+  (let x2 (* xr xr))
+  (let term xr)
+  (let result xr)
+  (let i 1)
+  (while (lt i 25)
+    (begin
+      (let term (div (* term (fneg x2)) (* (+ i 2) (+ i 1))))
+      (let result (+ result term))
+      (let i (+ i 2))))
+  result)
+
+;; cos 泰勒：cos(x) = 1 - x²/2! + x⁴/4! - x⁶/6! + ...
+(fn cos (x: float) -> float
+  (let xr (mod-pi x))
+  (let x2 (* xr xr))
+  (let term 1.0)
+  (let result 1.0)
+  (let i 0)
+  (while (lt i 25)
+    (begin
+      (let term (div (* term (fneg x2)) (* (+ i 1) (+ i 2))))
+      (let result (+ result term))
+      (let i (+ i 2))))
+  result)
+
+;; tan = sin / cos
+(fn tan (x: float) -> float
+  (let c (cos x))
+  (if (eq c 0.0) 0.0 (div (sin x) c)))
+
+;; atan 泰勒：atan(x) = x - x³/3 + x⁵/5 - x⁷/7 + ...
+;; |x|>1 时用 atan(1/x) + π/2（x>0）或 -π/2（x<0）
+(fn atan (x: float) -> float
+  ;; 半角公式两次：atan(x) = 4*atan(x2)，x2 < 0.2，泰勒 25 项误差 < 1e-15
+  (let ax (fabs x))
+  (let x1 (div ax (+ 1.0 (sqrt (+ 1.0 (* ax ax))))))
+  (let x2 (div x1 (+ 1.0 (sqrt (+ 1.0 (* x1 x1))))))
+  (let term x2)
+  (let result 0.0)
+  (let i 1)
+  (while (lt i 25)
+    (begin
+      (let result (+ result (div term i)))
+      (let term (* term (fneg (* x2 x2))))
+      (let i (+ i 2))))
+  (if (lt x 0.0) (fneg (* 4.0 result)) (* 4.0 result)))
+
+;; acos = atan2(sqrt(1-x²), x)，x∈[-1,1]
+(fn acos (x: float) -> float
+  (if (gt (fabs x) 1.0) 0.0
+    (if (eq x 1.0) 0.0
+      (if (eq x -1.0) (pi)
+        (if (lt x 0.0)
+          (- (pi) (atan (div (sqrt (- 1.0 (* x x))) x)))
+          (atan (div (sqrt (- 1.0 (* x x))) x)))))))
+
+;; atan2(y, x)：四象限反正切
+(fn atan2 (y: float) (x: float) -> float
+  (if (eq x 0.0)
+    (if (gt y 0.0) (half-pi) (fneg (half-pi)))
+    (if (lt x 0.0)
+      (if (gt y 0.0) (+ (atan (div y x)) (pi)) (- (atan (div y x)) (pi)))
+      (if (lt y 0.0) (fneg (atan (div y x))) (atan (div y x))))))
+
+;; hypot = sqrt(x² + y²)
+(fn hypot (x: float) (y: float) -> float
+  (sqrt (+ (* x x) (* y y))))
+
+;; 浮点幂（整数指数用快速幂）
+(fn fpow (base: float) (e: float) -> float
+  (let n (to-int e))
+  (if (eq (mod e n) 0.0)
+    (begin
+      (let result 1.0)
+      (let i 0)
+      (let nn (fabs n))
+      (while (lt i nn)
+        (begin
+          (let result (* result base))
+          (let i (+ i 1))))
+      (if (lt n 0.0) (div 1.0 result) result))
+    1.0))

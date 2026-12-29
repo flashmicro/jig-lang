@@ -1,0 +1,50 @@
+;; lib/math.jig 整数数学工具（包装内置算术/比较，无浮点）
+;; 约定：越界一律钳制或按定义兜底，不抛错。
+
+(fn square (x: int) -> int
+  (* x x))
+
+(fn max (a: int) (b: int) -> int
+  (if (lt a b) b a))
+
+(fn min (a: int) (b: int) -> int
+  (if (lt a b) a b))
+
+(fn abs (n: int) -> int
+  (if (lt n 0) (- 0 n) n))
+
+;; 钳到 [lo, hi]（lo>hi 时按先 lo 后 hi 顺序生效）
+(fn clamp (n: int) (lo: int) (hi: int) -> int
+  (max lo (min hi n)))
+
+;; 符号：-1 / 0 / 1
+(fn sign (n: int) -> int
+  (if (lt n 0) -1 (if (eq n 0) 0 1)))
+
+;; 整数幂（exp<0 得 0，避免除零）
+(fn pow-int (base: int) (exp: int) -> int
+  (if (lt exp 0)
+      0
+      (begin
+        (let i 0)
+        (let acc 1)
+        (while (lt i exp)
+          (begin
+            (let acc (* acc base))
+            (let i (+ i 1))))
+        acc)))
+
+;; 最大公约数（辗转相除，取绝对值；gcd(0,0)=0）
+(fn gcd (a: int) (b: int) -> int
+  (let x (abs a))
+  (let y (abs b))
+  (while (lt 0 y)
+    (begin
+      (let t (mod x y))
+      (let x y)
+      (let y t)))
+  x)
+
+;; 偶数判定
+(fn is-even (n: int) -> bool
+  (eq (mod n 2) 0))
