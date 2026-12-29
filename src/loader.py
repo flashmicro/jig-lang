@@ -40,6 +40,12 @@ def _rename_expr(expr: dict[str, Any], rmap: dict[str, str]) -> None:
             _rename_expr(s, rmap)
     elif kind == "field-access":
         _rename_expr(expr["object"], rmap)
+    elif kind == "match":
+        _rename_expr(expr["expr"], rmap)
+        for arm in expr["arms"]:
+            _rename_expr(arm["body"], rmap)
+    elif kind == "try":
+        _rename_expr(expr["expr"], rmap)
 
 
 def load(path: str) -> dict[str, Any]:
@@ -80,7 +86,9 @@ def load(path: str) -> dict[str, Any]:
 
         own = {it["name"] for it in local if it["kind"] in ("fn", "struct")}
         rmap = {n: f"{alias}.{n}" for n in own} if alias else {}
+        source = os.path.basename(abs_path)
         for it in local:
+            it["source"] = source
             if it["kind"] == "fn":
                 if alias:
                     it["name"] = rmap[it["name"]]

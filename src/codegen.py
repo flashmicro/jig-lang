@@ -109,6 +109,16 @@ def free_in(node: Any, bound: set[str], out: set[str]) -> None:
     if k == "lambda":
         free_in(node["body"], set(bound) | {p["name"] for p in node["params"]}, out)
         return
+    if k == "match":
+        free_in(node["expr"], bound, out)
+        for arm in node["arms"]:
+            arm_bound = set(bound)
+            arm_bound.update(arm["vars"])
+            free_in(arm["body"], arm_bound, out)
+        return
+    if k == "try":
+        free_in(node["expr"], bound, out)
+        return
     for key, v in node.items():
         if key == "loc":
             continue
@@ -126,6 +136,8 @@ class Codegen:
         self.ast = ast
         self.functions: dict[str, list[Any]] = {}
         self.structs: dict[str, dict[str, str]] = {}
+        self.enums: dict[str, list[str]] = {}
+        self.variant_owner: dict[str, str] = {}
         self.exports: set[str] = set()
         self.tmp = 0
         self.fn_names: set[str] = set()
@@ -139,6 +151,12 @@ class Codegen:
         for item in self.ast["items"]:
             if item["kind"] == "struct":
                 self.structs[item["name"]] = {f["name"]: f["type"]["name"] for f in item["fields"]}
+            elif item["kind"] == "enum":
+                vmap: dict[str, int] = {}
+                for v in item["variants"]:
+                    vmap[v["name"]] = len(v["fields"])
+                    self.variant_owner[v["name"]] = item["name"]
+                self.enums[item["name"]] = vmap
             elif item["kind"] == "export":
                 self.exports.add(item["name"])
         for item in self.ast["items"]:
@@ -149,6 +167,7 @@ class Codegen:
         return {
             "functions": self.functions,
             "structs": self.structs,
+            "enums": self.enums,
             "exports": sorted(self.exports),
             "entry": "main" if "main" in self.functions else None,
         }
@@ -210,6 +229,8 @@ class Codegen:
             return [("LOAD", node["name"])]
         if kind == "try":
             return self.gen_try(node)
+        if kind == "match":
+            return self.gen_match(node)
         if kind == "let":
             return self.gen_let(node)
         if kind == "block":
@@ -252,6 +273,107 @@ class Codegen:
                        .replace('\\"', '"').replace("\\\\", "\\"))
             return raw
         return None  # unit
+
+    def gen_match(self, node: dict[str, Any]) -> list[Any]:
+        """穷尽分支匹配：result(ok/err) 或 enum 变体。按臂标签分派代码生成。"""
+        arms = node["arms"]
+        if any(a["kind"] in self.variant_owner for a in arms):
+            return self._gen_match_enum(node, arms)
+        return self._gen_match_result(node, arms)
+
+    def _gen_match_result(self, node: dict[str, Any], arms: list[dict[str, Any]]) -> list[Any]:
+        """(match e (ok v) then) (err e) else 生成穷尽分支字节码。
+
+        布局：
+            <e> STORE r
+            ;; ok 臂
+            LOAD r; IS_OK; JIF <跳过 ok 臂到 err 判断>
+            LOAD r; RESULT_OK; STORE v_ok; <then>; JMP <exit>
+            ;; err 臂
+            LOAD r; RESULT_ERR; STORE v_err; <else>
+        变量名可能与外层冲突，用临时名绑定后在臂内 STORE 到目标名。
+        """
+        r = f"$match{self.tmp}"
+        self.tmp += 1
+        by_kind = {a["kind"]: a for a in arms}
+        ok_arm = by_kind.get("ok")
+        err_arm = by_kind.get("err")
+
+        instrs: list[Any] = list(self.gen_expr(node["expr"]))
+        instrs.append(("STORE", r))
+
+        then_instrs: list[Any] = []
+        if ok_arm is not None:
+            then_instrs.append(("LOAD", r))
+            then_instrs.append(("RESULT_OK",))
+            if ok_arm["vars"]:
+                then_instrs.append(("STORE", ok_arm["vars"][0]))
+            then_instrs.extend(self.gen_expr(ok_arm["body"]))
+        else:
+            then_instrs.append(("PUSH", None))
+
+        else_instrs: list[Any] = []
+        if err_arm is not None:
+            else_instrs.append(("LOAD", r))
+            else_instrs.append(("RESULT_ERR",))
+            if err_arm["vars"]:
+                else_instrs.append(("STORE", err_arm["vars"][0]))
+            else_instrs.extend(self.gen_expr(err_arm["body"]))
+        else:
+            else_instrs.append(("PUSH", None))
+
+        # ok 判断：IS_OK 为假跳到 err 臂
+        instrs.append(("LOAD", r))
+        instrs.append(("IS_OK",))
+        instrs.append(("JIF", len(then_instrs) + 1))
+        instrs.extend(then_instrs)
+        instrs.append(("JMP", len(else_instrs)))
+        instrs.extend(else_instrs)
+        return instrs
+
+    def _gen_match_enum(self, node: dict[str, Any], arms: list[dict[str, Any]]) -> list[Any]:
+        """枚举变体穷尽匹配（可带载荷）。线性判别标签，末臂兜底。
+
+        有载荷臂判别通过后解包载荷绑定到臂变量；无载荷臂直接进 body。
+        非末臂块：
+            LOAD r; VARIANT_TAG; PUSH tag; EQ; JIF <跳过本臂>
+            [LOAD r; VARIANT_FIELD j; STORE var_j] <body>; JMP <链尾出口>
+        末臂：<body>（check 层已保证穷尽）。
+        """
+        r = f"$match{self.tmp}"
+        self.tmp += 1
+        bodies: list[list[Any]] = []
+        for arm in arms:
+            prologue: list[Any] = []
+            enum_name = self.variant_owner[arm["kind"]]
+            for j, var in enumerate(arm["vars"]):
+                prologue += [("LOAD", r), ("VARIANT_FIELD", j), ("STORE", var)]
+            bodies.append(prologue + self.gen_expr(arm["body"]))
+
+        instrs: list[Any] = list(self.gen_expr(node["expr"]))
+        instrs.append(("STORE", r))
+
+        n = len(arms)
+        tail = len(bodies[-1])
+        blocks: list[list[Any]] = []
+        for i in range(n - 2, -1, -1):
+            body = bodies[i]
+            block: list[Any] = [
+                ("LOAD", r),
+                ("VARIANT_TAG",),
+                ("PUSH", arms[i]["kind"]),
+                ("EQ",),
+                ("JIF", len(body) + 1),
+            ]
+            block.extend(body)
+            block.append(("JMP", tail))
+            blocks.append(block)
+            tail = 5 + len(body) + 1 + tail
+        blocks.reverse()
+        for b in blocks:
+            instrs.extend(b)
+        instrs.extend(bodies[-1])
+        return instrs
 
     def gen_try(self, node: dict[str, Any]) -> list[Any]:
         """(try e)：e 是 result<T,E>；ok 取 T，err 立即 RET 把 E 交回调用方。
@@ -547,6 +669,10 @@ class Codegen:
             instrs.append(("BINREADER_CLOSE",))
         elif callee == "now":
             instrs.append(("NOW",))
+        elif callee == "clock-set":
+            instrs.append(("CLOCK_SET",))
+        elif callee == "clock-advance":
+            instrs.append(("CLOCK_ADVANCE",))
         elif callee == "sleep-ms":
             instrs.append(("SLEEP_MS",))
         elif callee == "http-get":
@@ -567,6 +693,8 @@ class Codegen:
             instrs.append(("RE_REPLACE",))
         elif callee in self.structs:
             instrs.append(("NEW_STRUCT", callee, arity))
+        elif callee in self.variant_owner:
+            instrs.append(("NEW_VARIANT", self.variant_owner[callee], callee, arity))
         else:
             if callee in self.local_names and callee not in self.fn_names:
                 # (f x) 直呼：名字不是原语/算子/顶层函数/struct，就当局部函数值调

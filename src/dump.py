@@ -9,7 +9,7 @@ import json
 from typing import Any
 
 SCHEMA_NAME = "jig/facts"
-SCHEMA_VERSION = 2  # v0.27：语言改名 Jig，schema 名随之变更
+SCHEMA_VERSION = 10  # v0.47：facts 新增 diagnostic_errors 编译期诊断码目录
 
 
 def to_json(facts: dict[str, Any], indent: int = 2) -> str:

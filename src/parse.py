@@ -144,6 +144,8 @@ class Parser:
             return self.parse_fn(head)
         if head.kind == "ident" and head.value == "struct":
             return self.parse_struct(head)
+        if head.kind == "ident" and head.value == "enum":
+            return self.parse_enum(head)
         if head.kind == "ident" and head.value == "export":
             name = self.expect("ident")
             self.expect("rparen")
@@ -159,6 +161,14 @@ class Parser:
             self.expect("rparen")
             return {"kind": "import", "path": tpath.value[1:-1], "alias": alias,
                     "loc": [head.start, tpath.end]}
+        if head.kind == "ident" and head.value == "needs":
+            caps: list[str] = []
+            while self.peek() and self.peek().kind == "ident":
+                caps.append(self.next().value)
+            self.expect("rparen")
+            if not caps:
+                raise ParseError("needs 至少声明一项能力", head.start, head.end)
+            return {"kind": "needs", "caps": caps, "loc": [head.start, head.end]}
         raise ParseError(f"未知顶层形式: {head.value}", head.start, head.end)
 
     # -- 函数 ---------------------------------------------------------------
@@ -217,6 +227,27 @@ class Parser:
         self.expect("rparen")
         return {"kind": "struct", "name": name.value, "fields": fields, "loc": [kw.start, name.end]}
 
+    def parse_enum(self, kw: Token) -> dict[str, Any]:
+        name = self.expect("ident")
+        variants: list[dict[str, Any]] = []
+        while self.peek() and self.peek().kind == "lparen":
+            self.expect("lparen")
+            vname = self.expect("ident")
+            fields: list[dict[str, Any]] = []
+            # 带载荷变体：(rect w: float h: float)；无载荷：(red)
+            while self.peek() and self.peek().kind == "ident":
+                pname = self.next()
+                self.expect("colon")
+                ptype = self.parse_type()
+                fields.append({"name": pname.value, "type": ptype,
+                               "loc": [pname.start, ptype["loc"][1]]})
+            self.expect("rparen")
+            variants.append({"name": vname.value, "fields": fields,
+                             "loc": [vname.start, vname.end]})
+        self.expect("rparen")
+        return {"kind": "enum", "name": name.value, "variants": variants,
+                "loc": [kw.start, name.end]}
+
     def parse_field(self) -> dict[str, Any]:
         self.expect("lparen")
         fname = self.expect("ident")
@@ -270,6 +301,21 @@ class Parser:
         raise ParseError(f"期望类型, 得到 {t.value}", t.start, t.end, code="E_SIGNATURE")
 
     # -- 模式（解构绑定） ---------------------------------------------------
+
+    def parse_match_arm(self) -> dict[str, Any]:
+        """解析一个 match 分支：`(ok v) body` / `(err e) body`，或枚举变体臂 `(red) body` / `(rect w h) body`。
+
+        绑定变量可选，可为多个；result 臂单变量，枚举多载荷臂按字段顺序绑定。
+        """
+        self.expect("lparen")
+        tag = self.expect("ident")
+        vars: list[str] = []
+        while self.peek() and self.peek().kind == "ident":
+            vars.append(self.next().value)
+        self.expect("rparen")
+        body = self.parse_expr()
+        return {"kind": tag.value, "vars": vars, "body": body,
+                "loc": [tag.start, tag.end]}
 
     def parse_pattern(self) -> dict[str, Any]:
         t = self.peek()
@@ -361,6 +407,16 @@ class Parser:
                 expr = self.parse_expr()
                 self.expect("rparen")
                 return {"kind": "try", "expr": expr, "loc": [head.start, head.end]}
+            if head.kind == "ident" and head.value == "match":
+                # (match e (ok v) then) (err e) else  —— result 穷尽分支
+                scrutinee = self.parse_expr()
+                arms: list[dict[str, Any]] = []
+                while self.peek() and self.peek().kind == "lparen":
+                    arm = self.parse_match_arm()
+                    arms.append(arm)
+                self.expect("rparen")
+                return {"kind": "match", "expr": scrutinee, "arms": arms,
+                        "loc": [head.start, head.end]}
             if head.kind == "ident" and head.value == "begin":
                 stmts = []
                 while self.peek() and self.peek().kind != "rparen":

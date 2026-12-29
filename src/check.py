@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any
 
 from dump import SCHEMA_NAME, SCHEMA_VERSION
+from errors import catalog as runtime_error_catalog, diagnostic_catalog
 
 
 BUILTIN_OPS: dict[str, dict[str, Any]] = {
@@ -176,6 +177,9 @@ KNOWN_PRIMS: dict[str, dict[str, Any]] = {
     "binreader-chunk": {"params": ["binreader", "int"], "returns": "result<bytes,string>"},
     "binreader-close": {"params": ["binreader"], "returns": "unit"},
     "now": {"params": [], "returns": "float"},
+    # 确定性环境：clock-set 注入虚拟时钟秒数；clock-advance 推进虚拟时钟毫秒
+    "clock-set": {"params": ["float"], "returns": "unit"},
+    "clock-advance": {"params": ["int"], "returns": "unit"},
     "sleep-ms": {"params": ["int"], "returns": "unit"},
     # 位运算：int 上的按位与/或/异或、左移、算术右移（序列化/校验和必需）
     "band": {"params": ["int", "int"], "returns": "int"},
@@ -241,24 +245,85 @@ KNOWN_PRIMS: dict[str, dict[str, Any]] = {
 }
 
 
+# -- 能力声明（needs） -----------------------------------------------------
+# 副作用原语按能力分档；纯计算/输出类不进表。模块顶部 `(needs cap ...)`
+# 显式声明所需能力，签名检查阶段扫描调用，用到未声明能力即编译期诊断。
+# 设计取向：不引入效果类型系统，只做"声明 vs 调用"的静态比对（最小可判定）。
+CAPABILITIES: dict[str, str] = {
+    # 只读文件 / 目录遍历
+    "read-file": "fs-read", "read-lines": "fs-read", "read-text-lossy": "fs-read",
+    "read-file-bytes": "fs-read", "read-line": "fs-read", "read-file-bytes": "fs-read",
+    "open-read": "fs-read", "reader-next": "fs-read", "reader-close": "fs-read",
+    "open-read-bytes": "fs-read", "binreader-chunk": "fs-read", "binreader-close": "fs-read",
+    "list-dir": "fs-read", "list-dir-recursive": "fs-read", "exists": "fs-read",
+    "is-dir": "fs-read", "is-file": "fs-read", "file-mtime": "fs-read",
+    "file-size": "fs-read", "realpath": "fs-read", "cwd": "fs-read",
+    "basename": "fs-read", "dirname": "fs-read", "path-join": "fs-read",
+    "sha256-file": "fs-read",
+    # 写 / 删 / 改文件
+    "write-file": "fs-write", "write-file-atomic": "fs-write", "append-file": "fs-write",
+    "write-file-bytes": "fs-write", "mkdir": "fs-write", "mkdir-p": "fs-write",
+    "rmdir": "fs-write", "copy": "fs-write", "symlink": "fs-write",
+    "remove-file": "fs-write", "lock-acquire": "fs-write", "lock-release": "fs-write",
+    # 子进程
+    "exec": "process",
+    # 环境变量
+    "get-env": "env",
+    # 网络
+    "http-get": "net", "sock-connect": "net", "sock-listen": "net",
+    "sock-accept": "net", "sock-send": "net", "sock-recv": "net", "sock-close": "net",
+    "sock-set-timeout": "net", "http-serve-once": "net", "http-serve": "net",
+    # 线程 / 通道（并发副作用）
+    "thread-spawn": "thread", "thread-join": "thread", "chan": "thread",
+    "chan-send": "thread", "chan-recv": "thread", "chan-close": "thread",
+    # FFI（任意原生代码执行，最高危）
+    "ffi-open": "ffi", "ffi-close": "ffi", "ffi-sym": "ffi",
+    "ffi-buf": "ffi", "buf-len": "ffi", "buf-addr": "ffi", "buf-write": "ffi",
+    "buf-read": "ffi", "buf-write-int": "ffi", "buf-read-int": "ffi",
+    # 持久化存储
+    "sqlite-open": "storage", "sqlite-exec": "storage", "sqlite-query": "storage",
+    "sqlite-close": "storage", "sqlite-exec-params": "storage", "sqlite-query-params": "storage",
+}
+
+# 能力档位的展示顺序与说明，供诊断 suggestion 与 facts 输出。
+CAPABILITY_INFO: dict[str, str] = {
+    "fs-read": "只读文件 / 目录遍历",
+    "fs-write": "写 / 删 / 改文件与目录",
+    "process": "启动子进程 exec",
+    "env": "读取环境变量",
+    "net": "网络访问（HTTP / socket）",
+    "thread": "线程与通道并发",
+    "storage": "sqlite 持久化存储",
+    "ffi": "原生 FFI 调用（高危）",
+}
+
+
 class Checker:
     def __init__(self, ast: dict[str, Any]):
         self.ast = ast
         self.diagnostics: list[dict[str, Any]] = []
         self.fns: dict[str, dict[str, Any]] = {}
         self.structs: dict[str, dict[str, Any]] = {}
+        self.enums: dict[str, dict[str, Any]] = {}
+        self.variant_owner: dict[str, str] = {}
         self.calls: list[dict[str, Any]] = []
         self.exports: set[str] = set()
         self.locals: dict[str, str] = {}
         # lambda 作用域跟踪：depth>0 时禁止引用外层局部变量（闭包未实现）
         self.lambda_depth = 0
         self.outer_names: set[str] = set()
+        # 能力声明：模块顶部 `(needs cap ...)` 登记；used_caps 记录实际调用到的能力
+        self.declared_caps: set[str] = set()
+        self.declare_loc: dict[str, list[int]] = {}
+        self.used_caps: dict[str, list[Any]] = {}
+        self.unknown_needs: list[dict[str, Any]] = []
 
     # -- 诊断辅助 -----------------------------------------------------------
 
     def diag(self, code: str, loc: list[int], message: str,
              expected: str | None = None, found: str | None = None,
-             related: list[dict[str, Any]] | None = None) -> None:
+             related: list[dict[str, Any]] | None = None,
+             suggestion: str | None = None) -> None:
         d: dict[str, Any] = {"code": code, "loc": {"start": loc[0], "end": loc[1]}, "message": message}
         if expected is not None:
             d["expected"] = expected
@@ -266,14 +331,21 @@ class Checker:
             d["found"] = found
         if related:
             d["related"] = related
+        if suggestion is not None:
+            d["suggestion"] = suggestion
         self.diagnostics.append(d)
 
     # -- 入口 ---------------------------------------------------------------
 
     def check(self) -> dict[str, Any]:
         for item in self.ast["items"]:
+            if item["kind"] == "needs":
+                self.register_needs(item)
+        for item in self.ast["items"]:
             if item["kind"] == "struct":
                 self.register_struct(item)
+            elif item["kind"] == "enum":
+                self.register_enum(item)
         for item in self.ast["items"]:
             if item["kind"] == "fn":
                 self.register_fn(item)
@@ -284,15 +356,71 @@ class Checker:
                 self.check_fn(item)
             elif item["kind"] == "test":
                 self.check_test(item)
+        self.check_capabilities()
         return self.facts()
 
+    def register_needs(self, node: dict[str, Any]) -> None:
+        for cap in node["caps"]:
+            if cap not in CAPABILITY_INFO:
+                self.unknown_needs.append({"loc": node["loc"], "cap": cap})
+                self.diag("E_CAPABILITY", node["loc"], f"未知能力名: {cap}",
+                          suggestion="可选能力: " + ", ".join(sorted(CAPABILITY_INFO)))
+                continue
+            self.declared_caps.add(cap)
+            self.declare_loc.setdefault(cap, node["loc"])
+
+    def check_capabilities(self) -> None:
+        """比对实际调用到的能力与模块声明；用到未声明能力即编译期诊断。"""
+        for cap, locs in self.used_caps.items():
+            if cap not in self.declared_caps:
+                loc = locs[0]
+                declared = sorted(self.declared_caps)
+                decl_note = f"模块已声明: {', '.join(declared)}" if declared else "模块未声明任何能力"
+                self.diag(
+                    "E_CAPABILITY", loc,
+                    f"使用了未声明的能力 {cap}（{CAPABILITY_INFO.get(cap, '')}）",
+                    related=[{"loc": {"start": 0, "end": 0}, "note": decl_note}],
+                    suggestion=f"在模块顶部增加 (needs {cap})；"
+                               f"同一能力的其它调用点一并纳入。可选能力: "
+                               + ", ".join(sorted(CAPABILITY_INFO)),
+                )
+
     def register_struct(self, node: dict[str, Any]) -> None:
+        if node["name"] in self.enums:
+            self.diag("E_SIGNATURE", node["loc"], f"结构体名与枚举冲突: {node['name']}")
         fields: dict[str, str] = {}
         for f in node["fields"]:
             if f["type"]["name"] == "?":
                 self.diag("E_FIELD_MISSING", f["loc"], f"字段 {f['name']} 缺少类型标注")
             fields[f["name"]] = f["type"]["name"]
-        self.structs[node["name"]] = {"fields": fields, "loc": node["loc"]}
+        self.structs[node["name"]] = {"fields": fields, "loc": node["loc"],
+                                      "source": node.get("source")}
+
+    def register_enum(self, node: dict[str, Any]) -> None:
+        name = node["name"]
+        if name in self.structs:
+            self.diag("E_SIGNATURE", node["loc"], f"枚举名与结构体冲突: {name}")
+        variants: dict[str, dict[str, Any]] = {}
+        seen: set[str] = set()
+        for v in node["variants"]:
+            if v["name"] in seen:
+                self.diag("E_SIGNATURE", v["loc"], f"枚举 {name} 变体重复: {v['name']}")
+                continue
+            if v["name"] in self.variant_owner:
+                self.diag("E_SIGNATURE", v["loc"],
+                          f"变体名 {v['name']} 已属于 {self.variant_owner[v['name']]}")
+                continue
+            fields = [{"name": f["name"], "type": f["type"]["name"]}
+                      for f in v["fields"]]
+            for f in v["fields"]:
+                if f["type"]["name"] == "?":
+                    self.diag("E_SIGNATURE", f["loc"],
+                              f"变体 {name}.{v['name']} 载荷字段 {f['name']} 缺少类型标注")
+            seen.add(v["name"])
+            variants[v["name"]] = {"fields": fields, "loc": v["loc"]}
+            self.variant_owner[v["name"]] = name
+        self.enums[name] = {"variants": variants, "loc": node["loc"],
+                            "source": node.get("source")}
 
     def register_fn(self, node: dict[str, Any]) -> None:
         params = [p["type"]["name"] for p in node["params"]]
@@ -304,6 +432,7 @@ class Checker:
             "returns": node["returns"]["name"],
             "tparams": node.get("tparams", []),
             "loc": node["loc"],
+            "source": node.get("source"),
         }
 
     # -- 函数 / 测试 --------------------------------------------------------
@@ -384,7 +513,7 @@ class Checker:
                 return "func<" + ",".join(sig["params"]) + ">->" + sig["returns"]
             # 裸标识符引用未定义局部变量（调用场景由 call 处理）
             self.diag("E_UNDEFINED", node["loc"], f"未定义标识符: {name}",
-                      related=[])
+                      related=self._candidates(name), suggestion=self._candidate(name))
             return "unit"
         if kind == "block":
             return self.check_block(node)
@@ -415,6 +544,8 @@ class Checker:
                 self.diag("E_TYPE_MISMATCH", node["loc"], "try 的错误类型与函数返回类型不一致",
                           expected=self.result_err(fn_ret), found=self.result_err(inner_t))
             return self.result_ok(inner_t)
+        if kind == "match":
+            return self.check_match(node)
         if kind == "if":
             cond = self.check_expr(node["cond"])
             then = self.check_expr(node["then"])
@@ -453,6 +584,118 @@ class Checker:
             return self.check_call(node)
         return "unit"
 
+    def check_match(self, node: dict[str, Any]) -> str:
+        """穷尽分支匹配。被匹配值可以是 result<Ok,Err> 或某个 enum 类型。
+
+        - result：ok / err 两分支都必须存在且不得重复，绑定变量分别窄化；
+        - enum：必须覆盖该枚举的全部变体，变体无载荷、不绑定变量；
+        - 各臂返回类型必须兼容，返回公共类型。
+        """
+        scrut_t = self.check_expr(node["expr"])
+        if self.is_result(scrut_t):
+            return self._check_match_result(node, scrut_t)
+        if scrut_t in self.enums:
+            return self._check_match_enum(node, scrut_t)
+        self.diag("E_TYPE_MISMATCH", node["loc"], "match 需要匹配一个 result 或 enum 值",
+                  expected="result<_,_> 或 enum 名", found=scrut_t,
+                  suggestion="用 (try e) 或 if 处理非 result / 非 enum 值。")
+        return "unit"
+
+    def _check_match_result(self, node: dict[str, Any], scrut_t: str) -> str:
+        ok_t = self.result_ok(scrut_t)
+        err_t = self.result_err(scrut_t)
+
+        tags = [a["kind"] for a in node["arms"]]
+        missing = [t for t in ("ok", "err") if t not in tags]
+        dup = {t for t in tags if tags.count(t) > 1}
+        if missing:
+            self.diag("E_MATCH_EXHAUSTIVE", node["loc"],
+                      f"match 缺少分支: {', '.join(missing)}",
+                      suggestion="result 必须同时覆盖 ok 与 err 两个分支。")
+        if dup:
+            self.diag("E_MATCH_EXHAUSTIVE", node["loc"],
+                      f"match 分支重复: {', '.join(sorted(dup))}",
+                      suggestion="每个标签在 match 中只能出现一次。")
+
+        arm_types: list[str] = []
+        for arm in node["arms"]:
+            saved_locals = dict(self.locals)
+            bind_t = ok_t if arm["kind"] == "ok" else err_t
+            if arm["vars"]:
+                self.locals[arm["vars"][0]] = bind_t
+            body_t = self.check_expr(arm["body"])
+            self.locals = saved_locals
+            arm_types.append(body_t)
+
+        self._check_arm_compat(node["loc"], arm_types)
+        return arm_types[0] if arm_types else "unit"
+
+    def _check_match_enum(self, node: dict[str, Any], enum_name: str) -> str:
+        variants = self.enums[enum_name]["variants"]
+        vnames = list(variants.keys())
+        tags = [a["kind"] for a in node["arms"]]
+        missing = [v for v in vnames if v not in tags]
+        dup = {t for t in tags if tags.count(t) > 1}
+        unknown = [t for t in tags if t not in variants]
+        if missing:
+            self.diag("E_MATCH_EXHAUSTIVE", node["loc"],
+                      f"match 缺少 {enum_name} 分支: {', '.join(missing)}",
+                      suggestion=f"枚举 {enum_name} 必须覆盖全部变体: {', '.join(vnames)}。")
+        if dup:
+            self.diag("E_MATCH_EXHAUSTIVE", node["loc"],
+                      f"match 分支重复: {', '.join(sorted(dup))}",
+                      suggestion="每个变体在 match 中只能出现一次。")
+
+        arm_types: list[str] = []
+        for arm in node["arms"]:
+            if arm["kind"] in unknown:
+                self.diag("E_MATCH_EXHAUSTIVE", arm["loc"],
+                          f"{enum_name} 没有变体 {arm['kind']}",
+                          related=[{"loc": self.enums[enum_name]["loc"],
+                                    "note": f"定义 {enum_name}"}],
+                          suggestion=f"合法变体: {', '.join(vnames)}。")
+                body_t = self.check_expr(arm["body"])
+                arm_types.append(body_t)
+                continue
+            field_types = [f["type"] for f in variants[arm["kind"]]["fields"]]
+            saved_locals = dict(self.locals)
+            if not field_types:
+                if arm["vars"]:
+                    self.diag("E_TYPE_MISMATCH", arm["loc"],
+                              f"变体 {enum_name}.{arm['kind']} 无载荷，不能绑定变量 {', '.join(arm['vars'])}",
+                              suggestion="无载荷变体臂写成 (变体名) body。")
+            else:
+                if not arm["vars"]:
+                    self.diag("E_TYPE_MISMATCH", arm["loc"],
+                              f"变体 {enum_name}.{arm['kind']} 带载荷，需要绑定 {len(field_types)} 个变量",
+                              suggestion=f"写成 ({arm['kind']} " + " ".join("v" for _ in field_types)
+                                         + f") body，取载荷 {', '.join(field_types)}。")
+                elif len(arm["vars"]) != len(field_types):
+                    self.diag("E_TYPE_MISMATCH", arm["loc"],
+                              f"变体 {enum_name}.{arm['kind']} 绑定变量个数不符: "
+                              f"期望 {len(field_types)}, 得到 {len(arm['vars'])}",
+                              expected=str(len(field_types)), found=str(len(arm["vars"])))
+                else:
+                    for v, t in zip(arm["vars"], field_types):
+                        self.locals[v] = t
+            body_t = self.check_expr(arm["body"])
+            self.locals = saved_locals
+            arm_types.append(body_t)
+
+        self._check_arm_compat(node["loc"], arm_types)
+        return arm_types[0] if arm_types else "unit"
+
+    def _check_arm_compat(self, node_loc: list[int], arm_types: list[str]) -> None:
+        if len(arm_types) >= 2:
+            head, *rest = arm_types
+            for other in rest:
+                if not self.compat(head, other):
+                    self.diag("E_BRANCH_TYPE", node_loc, "match 各分支返回类型不一致",
+                              expected=head, found=other,
+                              suggestion="各分支应返回兼容类型，或在臂内统一转换。")
+                    break
+
+
     def check_lambda(self, node: dict[str, Any]) -> str:
         """匿名函数：可捕获外层局部变量（v0.20 闭包），参数遮蔽同名外层变量；
         lambda 内部 let 不泄漏到外层（退出时恢复整个 locals）。"""
@@ -490,6 +733,10 @@ class Checker:
         callee = node["callee"]
         arg_types = [self.check_expr(a) for a in node["args"]]
         self.calls.append({"caller": self.current_fn, "callee": callee, "loc": node["loc"]})
+        # 能力登记：副作用原语按所属能力记录调用位置，供 needs 比对。
+        cap = CAPABILITIES.get(callee)
+        if cap is not None:
+            self.used_caps.setdefault(cap, []).append(node["loc"])
 
         if callee == "ok":
             if len(arg_types) != 1:
@@ -632,6 +879,7 @@ class Checker:
             return "unit"
         if callee in BUILTIN_OPS:
             sig = BUILTIN_OPS[callee]
+            self._check_any_narrow(callee, sig["params"], arg_types, node["loc"])
             self.check_args(node["loc"], callee, sig["params"], arg_types)
             return sig["returns"]
         if callee in KNOWN_PRIMS:
@@ -643,6 +891,17 @@ class Checker:
             field_types = list(fields.values())
             self.check_args(node["loc"], callee, field_types, arg_types)
             return callee
+        if callee in self.variant_owner:
+            enum_name = self.variant_owner[callee]
+            field_types = [f["type"] for f in self.enums[enum_name]["variants"][callee]["fields"]]
+            if not field_types:
+                if len(arg_types) != 0:
+                    self.diag("E_TYPE_MISMATCH", node["loc"],
+                              f"枚举变体 {enum_name}.{callee} 无载荷，不接受实参",
+                              expected="0", found=str(len(arg_types)))
+            else:
+                self.check_args(node["loc"], callee, field_types, arg_types)
+            return enum_name
         if callee in self.fns:
             sig = self.fns[callee]
             if sig["tparams"]:
@@ -670,8 +929,98 @@ class Checker:
             self.check_args(node["loc"], callee, params, arg_types)
             return ret
 
-        self.diag("E_UNDEFINED", node["loc"], f"调用未定义函数: {callee}")
+        self.diag("E_UNDEFINED", node["loc"], f"调用未定义函数: {callee}",
+                  related=self._candidates(callee), suggestion=self._candidate(callee))
         return "unit"
+
+    # -- 候选名 / 修复建议 ---------------------------------------------------
+
+    # 数值类算子：any 进入前需显式窄化到 int/float
+    _NUM_OPS = {"+", "-", "*", "div", "mod", "lt", "le", "ge", "gt"}
+    _BOOL_OPS = {"not"}
+
+    def _check_any_narrow(self, callee: str, params: list[str],
+                           args: list[str], loc: list[int]) -> None:
+        """any 直接进入强类型算子时，前置提示先窄化（避免留到运行时才抛错）。
+
+        eq/ne 接受 any 比较，不提示；数值算子建议 to-int/to-float，布尔算子建议 to-bool。
+        """
+        if callee in ("eq", "ne"):
+            return
+        advice = "to-bool" if callee in self._BOOL_OPS else "to-int/to-float"
+        for i, (p, a) in enumerate(zip(params, args)):
+            if a == "any" and p in ("int", "float", "num", "bool"):
+                self.diag("E_ANY_UNNARROWED", loc,
+                          f"{callee} 第 {i + 1} 个实参是未确定类型的 any，"
+                          f"直接参与 {callee} 运算会在运行时抛错",
+                          found=a, expected=p,
+                          suggestion=f"先用 {advice} 显式窄化后再参与 {callee} 运算。")
+
+    @staticmethod
+    def _lev(a: str, b: str) -> int:
+        if a == b:
+            return 0
+        if not a:
+            return len(b)
+        if not b:
+            return len(a)
+        prev = list(range(len(b) + 1))
+        for i, ca in enumerate(a, start=1):
+            cur = [i]
+            for j, cb in enumerate(b, start=1):
+                cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                               prev[j - 1] + (ca != cb)))
+            prev = cur
+        return prev[-1]
+
+    def _sig_of(self, name: str) -> str | None:
+        """取符号的签名摘要，供候选补全展示；局部变量无签名返回 None。"""
+        if name in self.fns:
+            s = self.fns[name]
+            return "func<" + ",".join(s["params"]) + ">->" + s["returns"]
+        if name in self.structs:
+            return "struct"
+        if name in self.enums:
+            return "enum"
+        if name in BUILTIN_OPS:
+            s = BUILTIN_OPS[name]
+            return "(" + ",".join(s["params"]) + ") -> " + s["returns"]
+        if name in KNOWN_PRIMS:
+            s = KNOWN_PRIMS[name]
+            return "(" + ",".join(s["params"]) + ") -> " + s["returns"]
+        return None
+
+    def _source_of(self, name: str) -> str | None:
+        for table in (self.fns, self.structs, self.enums):
+            if name in table:
+                return table[name].get("source")
+        return None
+
+    def _candidates(self, name: str) -> list[dict[str, Any]]:
+        """为未定义名找最相近的已定义符号（局部/函数/结构体/枚举/内置原语），
+        返回距离 ≤3 的前 3 个结构化候选，带签名摘要与来源。"""
+        pool = (list(self.locals) + list(self.fns) + list(self.structs)
+                + list(self.enums) + list(BUILTIN_OPS) + list(KNOWN_PRIMS))
+        pool = [n for n in pool if n and not n[0].isupper()]
+        if not pool:
+            return []
+        scored = sorted((self._lev(name, n), n) for n in pool)
+        out: list[dict[str, Any]] = []
+        for dist, cand in scored:
+            if dist > 3 or len(out) >= 3:
+                break
+            out.append({"name": cand, "signature": self._sig_of(cand),
+                        "source": self._source_of(cand), "distance": dist})
+        return out
+
+    def _candidate(self, name: str) -> str | None:
+        """候选提示文本：取 top 候选拼成一句话（结构化列表见诊断 related）。"""
+        cands = self._candidates(name)
+        if not cands:
+            return None
+        parts = [f"{c['name']}" + (f" {c['signature']}" if c["signature"] else "")
+                 for c in cands]
+        return "是否想写: " + ", ".join(parts) + "？否则需先定义该符号或导入对应模块。"
 
     @staticmethod
     def is_result(t: str) -> bool:
@@ -823,14 +1172,18 @@ class Checker:
         if len(params) != len(args):
             self.diag("E_TYPE_MISMATCH", loc,
                       f"{callee} 参数个数不符: 期望 {len(params)}, 得到 {len(args)}",
-                      expected=f"{len(params)}", found=f"{len(args)}")
+                      expected=f"{len(params)}", found=f"{len(args)}",
+                      suggestion=f"为 {callee} 提供 {len(params)} 个实参"
+                                 f"（当前 {len(args)} 个）。")
             return
         for i, (p, a) in enumerate(zip(params, args)):
             if not self.compat(p, a):
                 self.diag("E_TYPE_MISMATCH", loc,
                           f"{callee} 第 {i + 1} 个参数类型不符",
                           expected=p, found=a,
-                          related=[{"loc": self.fns.get(callee, {}).get("loc", loc), "note": f"定义 {callee}"}])
+                          related=[{"loc": self.fns.get(callee, {}).get("loc", loc), "note": f"定义 {callee}"}],
+                          suggestion=f"第 {i + 1} 个参数应为 {p}，实际为 {a}；"
+                                     f"检查实参类型或用显式转换收窄。")
 
     # -- facts 输出 ---------------------------------------------------------
 
@@ -848,17 +1201,37 @@ class Checker:
                 "tparams": sig["tparams"],
                 "returns": sig["returns"],
                 "exported": item["name"] in self.exports,
+                "source": sig.get("source"),
                 "loc": {"start": sig["loc"][0], "end": sig["loc"][1]},
             })
         structs = [
             {"name": name, "fields": [{"name": k, "type": v} for k, v in s["fields"].items()],
+             "source": s.get("source"),
              "loc": {"start": s["loc"][0], "end": s["loc"][1]}}
             for name, s in self.structs.items()
         ]
+        enums = [
+            {"name": name, "source": s.get("source"),
+             "variants": [{"name": v, "fields": info["fields"]}
+                          for v, info in s["variants"].items()],
+             "loc": {"start": s["loc"][0], "end": s["loc"][1]}}
+            for name, s in self.enums.items()
+        ]
+        primitives = []
+        for pkind, table in (("op", BUILTIN_OPS), ("prim", KNOWN_PRIMS)):
+            for name, sig in sorted(table.items()):
+                primitives.append({"name": name, "kind": pkind,
+                                   "params": list(sig["params"]),
+                                   "returns": sig["returns"]})
         calls = [
             {"caller": c["caller"], "callee": c["callee"],
              "loc": {"start": c["loc"][0], "end": c["loc"][1]}}
             for c in self.calls
+        ]
+        capabilities = [
+            {"name": cap, "description": CAPABILITY_INFO[cap],
+             "loc": {"start": self.declare_loc[cap][0], "end": self.declare_loc[cap][1]}}
+            for cap in sorted(self.declared_caps)
         ]
         return {
             "schema": SCHEMA_NAME,
@@ -866,7 +1239,12 @@ class Checker:
             "module": "<file>",
             "functions": functions,
             "structs": structs,
+            "enums": enums,
+            "primitives": primitives,
             "calls": calls,
+            "capabilities": capabilities,
+            "runtime_errors": runtime_error_catalog(),
+            "diagnostic_errors": diagnostic_catalog(),
             "diagnostics": self.diagnostics,
         }
 

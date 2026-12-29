@@ -323,3 +323,185 @@ literal       ::= int | "-" int | "true" | "false" | "unit"
 - dump 已锁定 JSON（schema 名 `jig/facts`，version 2；v0.27 随语言改名升版）。
 - 结果类型为显式 `ok/err`（`result<T,E>`）；仅做 struct/数组位置解构，未做 sum 类型分支匹配。
 - 测试原语清单（`assert-eq` 起步，其余按靶测加）。
+
+## 8. v0.35 补充：AI 闭环加固（能力声明 / 诊断建议 / 运行时边界）
+
+围绕"AI 自主生成→检查→修复→运行"闭环，在不引入效果类型、所有权、宏的前提下补齐：
+
+- **能力声明 `(needs cap ...)`**：模块顶部显式声明副作用能力档位（`fs-read` / `fs-write` / `process` / `env` / `net` / `thread` / `storage` / `ffi`）。签名检查阶段扫描调用，用到未声明能力即报 `E_CAPABILITY`，编译期卡死；未声明的能力名同样诊断。已声明能力写入 facts 的 `capabilities` 字段。纯计算与 `print` 输出不属能力。
+- **诊断修复建议**：结构化诊断新增 `suggestion` 字段——类型不符/参数个数不符给出目标类型与实参方向；未定义符号按编辑距离给最相近候选名。facts schema 升至 version 3。
+- **运行时有界性**：VM 增加指令步数上限（默认 2,000,000）与调用深度上限（默认 256），超限转 `VMRuntimeError`（死循环 / 无限递归），不再挂住 runner；上限可经构造参数覆盖。
+- **测试批量执行**：`run.py --test <源文件>` 逐条跑全部 `(test ...)` 块，每个用例独立 VM 隔离状态与步数，输出 `jig/test-results` JSON（total/failed/results）；有用例失败退出码 1。
+
+## 9. v0.36 补充：result 穷尽匹配与 any 窄化前置
+
+- **`match` 穷尽匹配**：表达式 `(match e (ok v) then) (err e) else`，被匹配值必须是 `result<Ok,Err>`。检查阶段保证 `ok`/`err` 两分支齐备、不重复；绑定变量分别窄化为 `Ok` / `Err` 类型；两臂返回类型须兼容。缺分支/重复分支报 `E_MATCH_EXHAUSTIVE`，两臂类型不一致报 `E_BRANCH_TYPE`。字节码新增 `RESULT_OK` / `RESULT_ERR` 指令（不解包抛错，直接取右值）。别名导入下 match 臂内调用同步加前缀。
+- **any 窄化前置**：未确定类型的 `any` 直接进入数值/布尔算子时，检查期报 `E_ANY_UNNARROWED`，提示先用 `to-int`/`to-float`/`to-bool` 显式窄化；`eq`/`ne` 比较 any 不误报。窄化后放行。
+
+## 10. v0.37 补充：确定性环境注入（虚拟时钟 + 固定种子）
+
+- **虚拟时钟**：VM 可注入虚拟时钟（构造参数 `clock` 或语言侧 `clock-set` 设秒数、`clock-advance` 推进毫秒）。注入后 `now` 读虚拟时钟；`sleep-ms` 只推进虚拟时钟、不真实睡眠。未注入时保持真实墙钟，既有行为不变。
+- **固定随机种子**：VM 构造参数 `seed` 不为 None 时固定 `random.Random` 种子；`--test` 批量执行时每个用例独立 VM 并以 `seed=0` 起，随机序列可复现、用例间互不污染。程序内仍可用 `rand-seed` 显式播种覆盖。
+- 确定性目标：同一份程序在固定时钟/种子下两次运行结果一致，便于 AI 自动生成测试与自动修复。
+
+## 11. v0.38 补充：自定义枚举（enum）与变体穷尽匹配
+
+- **枚举定义**：顶层 `(enum Color (red) (green) (blue))`，登记枚举名与变体列表；枚举名与结构体名冲突、变体名跨枚举重名均在检查期报 `E_SIGNATURE`。
+- **变体值**：调用形式构造变体值，运行时表示 `("variant", 枚举名, 变体名, 载荷)`，展示与 JSON 序列化见 §12。
+- **穷尽匹配**：`match` 的被匹配值可以是 `result<Ok,Err>` 或某个 enum 类型。必须覆盖该枚举全部变体，缺/重/未知变体报 `E_MATCH_EXHAUSTIVE`；各臂返回类型兼容，否则 `E_BRANCH_TYPE`。
+- **代码生成**：枚举匹配按标签线性判别（`VARIANT_TAG` 取变体名，`EQ` 与字面量比较），末臂兜底；`result` 匹配沿用 `IS_OK`/`RESULT_OK`/`RESULT_ERR` 路径。
+
+## 12. v0.39 补充：枚举变体带载荷
+
+- **带载荷变体**：定义 `(circle r: float)`，单个命名载荷及类型标注；构造 `(circle 3.0)` 在检查期校验实参个数与类型。无载荷变体仍写 `(point)`。
+- **臂解包绑定**：有载荷臂 `(circle r) body` 把载荷绑定到 `r`，窄化为载荷类型；带载荷臂未绑变量报 `E_TYPE_MISMATCH`，无载荷臂绑变量同样拦截。
+- **运行时值**：四元组 `("variant", enum, variant, payload)`；展示 `Shape.circle(3.0)`，无载荷为 `Shape.point`；JSON 序列化为 `{"enum", "tag", "payload"}`，无载荷省略 `payload`。
+- **facts**：`enums.variants` 为对象列表 `{name, payload}`，schema 升至 v5。
+
+## 13. v0.40 补充：API 签名目录与候选补全
+
+- **原语签名目录**：facts 新增 `primitives` 段，合并 `BUILTIN_OPS`（kind=`op`）与 `KNOWN_PRIMS`（kind=`prim`），每项 `{name, kind, params, returns}`，供 AI 程序化检索可用符号与签名。
+- **候选结构化**：未定义符号（`E_UNDEFINED`）按编辑距离返回距离 ≤3 的前 3 个候选，写入诊断 `related: [{name, signature, distance}]`；`signature` 为签名摘要（函数 `func<params>->returns`，原语 `(params) -> returns`，结构/枚举标 `struct`/`enum`）。`suggestion` 文本并列 top 候选。
+- 候选池覆盖：局部变量、用户函数、结构体、枚举、内置算子与原语。facts schema 升至 v6。
+
+## 14. v0.41 补充：枚举变体多载荷
+
+- **多字段变体**：定义 `(rect w: float h: float)`，任意多个命名字段；构造逐参校验个数与类型。
+- **臂多变量绑定**：`(rect w h) body` 按字段顺序逐一绑定并窄化；绑定个数不符、带载荷未绑、无载荷误绑报 `E_TYPE_MISMATCH`。
+- **运行时值**：载荷存为列表 `("variant", enum, variant, [v1, v2, ...])`；`VARIANT_FIELD i` 取第 i 个；展示 `Shape.rect(3.0, 4.0)`，无载荷 `Shape.point`；JSON `payload` 为列表。
+- facts `enums.variants[].fields` 为 `{name, type}` 列表，schema 升至 v7。
+
+## 15. v0.42 补充：跨模块符号来源标注
+
+- **来源标注**：loader 给顶层 `fn`/`struct`/`enum` 打 `source`（来源文件名）；facts `functions`/`structs`/`enums` 每项输出 `source`，本模块为入口文件名、导入为库文件名。
+- **候选带来源**：`E_UNDEFINED` 候选 `related` 项新增 `source`；库函数标来源库文件，内置算子/原语为 `null`。
+- 跨模块符号经扁平合并已在符号表与候选池中，本轮补齐来源可检索性。facts schema 升至 v8。
+
+## 16. v0.43 补充：可注入文件系统后端与内存测试隔离
+
+- **后端抽象**：`fsbackend.py` 定义 `HostFS`（真实宿主 OS，行为不变）与 `MemFS`（字典存 bytes、集合存目录）两套实现；VM 持有 `self.fs`，构造参数 `fs=` 可注入，默认 `HostFS()`。
+- **原语下沉**：读文本/字节/有损读、写文本/字节/追加、原子写、列目录/递归、建目录/删目录、删文件、拷贝、符号链接、存在性/文件/目录/大小/修改时间/真实路径/当前目录、文件锁，全部改走后端接口；VM 内不再直接调 `os`/`open`/`shutil`。
+- **内存后端语义**：路径归一化为绝对 posix 形式；原子写简化为直接覆盖；文件锁 no-op 成功；符号链接、mtime 等宿主专属能力抛 `OSError`，由指令转 `err` 结果，不崩溃。
+- **测试隔离**：`run.py --test` 每条用例注入全新 `MemFS()`，配合既有虚拟时钟与固定种子，用例之间文件系统互不污染、不碰宿主磁盘，结果可复现。
+- 未纳入后端：`exec` 子进程、环境变量、`path-join`/`basename`/`dirname` 纯路径字符串处理、`mmap`/归档解析（依赖宿主 fd 或纯字符串，保持原状）。
+
+## 17. v0.44 补充：运行时错误结构化（类别码 + 机读字段）
+
+- **异常基类**：`VMRuntimeError(message, code="runtime", detail=None)`，`code` 限定在 `type / bounds / handle / undefined / divzero / encode / state / runtime` 八类；`to_dict()` 输出 `{code, message, detail?}`。
+- **打标范围**：本轮先给边界最清晰的高频路径打标——数组/字符串/bytes/argv 越界（`bounds`，detail 带 index/length）、map 缺键与未定义函数/局部变量（`undefined`，detail 带 name/key）、除零/取模除零（`divzero`）、类型不符（`type`）、map 键值不成对与调用过深（`state`）；其余抛错点暂归兜底 `runtime`，可后续逐类补标。
+- **出口结构化**：普通执行捕获 `VMRuntimeError` 后向 stderr 输出 `{"schema":"jig/runtime-error", code, message, detail?}`，退出码 1；`--test` 结果里 `error` 由字符串改为 `to_dict()` 对象，与编译期 facts 诊断对齐，便于 AI 程序化解析错误类别并自动重试。
+- 语言级 result 的 `err` 侧（原语内部捕获宿主/库异常、线程/通道错误）仍保留字符串消息，不并入致命运行时错误通道。
+
+## 18. v0.45 补充：运行时错误关键词兜底归类
+
+- **推断兜底**：`VMRuntimeError` 的 `code` 参数改为可选（`None` 表示未指定）；未显式指定时基类按消息关键词归入 `bounds / undefined / divzero / handle / encode / state / type`，都不命中才归 `runtime`；显式传入的类别码优先于推断。
+- **规则顺序**：除零 → 越界 → 未定义/缺键 → 句柄/已关闭 → 编码解析 → 状态时序 → 类型不符 → 兜底。句柄、编码、状态各有独立关键词表，避免被"要求/得到"等类型词误吞。
+- **覆盖**：剩余约 150 处抛错点无需逐点改写即获得类别码；越界/缺键/未定义/除零等已显式打标并带 detail 的路径保持不变。
+- 推断仅作辅助标签，完整 `message` 始终保留；宿主/外部操作失败（sqlite/ffi/buf 分配等）归入 `runtime`，不硬塞编码类。
+
+## 19. v0.46 补充：错误类别元数据入 facts 并附修复建议
+
+- **单一来源**：新增 `errors.py`，定义八类运行时错误的 `code / description / suggestion`；vm 基类与 check facts 共用，避免两处漂移。
+- **运行时错误带建议**：`to_dict()` 在 `code/message/detail?` 之外按类别附 `suggestion` 通用修复建议；普通执行与 `--test` 出口随之带上。
+- **facts 对照表**：facts 新增 `runtime_errors` 数组（固定顺序八类，含 code/description/suggestion），供 AI 在生成前后查询可用错误类别与修复方向；schema 升至 v9。
+- 类别元数据与编译期 `diagnostics` 并列：前者是静态目录，后者是本次检查的具体诊断。
+
+## 20. v0.47 补充：编译期诊断码目录入 facts
+
+- **对称目录**：`errors.py` 新增十个编译期诊断码 `E_PARSE / E_SIGNATURE / E_FIELD_MISSING / E_TYPE_MISMATCH / E_UNDEFINED / E_BRANCH_TYPE / E_CAPABILITY / E_MATCH_EXHAUSTIVE / E_ANY_UNNARROWED / E_LOAD` 的描述与建议；facts 新增 `diagnostic_errors` 数组，与 `runtime_errors` 并列。
+- **目录分工**：`primitives` 是可用 API 目录，`diagnostic_errors` 是编译期诊断码目录，`runtime_errors` 是运行时错误类别目录；三者共同构成 AI 查询的静态元数据。
+- 实际诊断产出的 `code` 均可在 `diagnostic_errors` 目录中查到；schema 升至 v10。
+
+## 21. v0.48 补充：高频 type/handle 错误的结构化 detail
+
+- **类型不符带 expected/found**：新增 `VM.type_name(v)` 取运行时值的 Jig 类型标签（unit/int/float/bool/string/array/bytes/map/result/function/handle/…）；高频 type 抛错点在 `detail` 中附 `{"expected": <类型>, "found": <实际类型>}`，覆盖数组下标/写入/长度、map 取值与键、字符串/bytes 下标、布尔取反、to-int/to-float、bytes-to-string 等路径。
+- **句柄错误带标识**：非句柄传入附 `{"expected": "handle", "found": <类型>}`；句柄种类不符附 `expected/found/handle_id`；已关闭或不存在的句柄附 `handle_id`。
+- **detail 结构约定**：`bounds` 带 index/length，`undefined` 带 name/key，`type` 带 expected/found，`handle` 带 handle_id；其余类别暂不强制。字段随 `to_dict()` 一并输出到普通执行 stderr 与 `--test` 结果。
+- 未改动 facts schema：detail 属运行时出口，不进静态目录。
+
+## 22. v0.49 补充：核心数据结构与字符串/bytes 路径的 type detail 扩面
+
+- **扩面范围**：在 v0.48 高频点基础上，把核心数据结构与基础字符串/bytes 原语的 type 抛错点统一补成 expected/found——map-set/has/keys、map 取值、arr-contains、sort、arg-parse 选项表、strlen/split/contains/starts/ends/trim/lower/upper、parse-int/parse-float、bytes-from-string/len/slice/concat、to-bytes、call 函数值、字段访问结构体等。
+- **多值约定**：单值 `found` 为类型字符串；两个及以上实参的原语，`found` 为类型标签数组（按实参顺序），`expected` 为共同期望类型。
+- **未覆盖批次**：FS/归档/编码/sqlite/网络/FFI 等外围原语的类型不符仍走类别码 + message，未逐一补 expected/found；handle/encode/state/bounds 类别维持 v0.48 约定。
+
+## 23. v0.50 补充：外围原语 type/handle detail 收尾
+
+- **外围 type 补面**：时间/随机、归档（zip/tar）、sqlite 参数与 SQL/数组、虚拟时钟/睡眠、FS 读写与锁、buf/bytes 写入、正则匹配/替换、HTTP 头与 URL、JSON/YAML 解析、路径拼接、算术位运算、日志等级、arg-parse 键值等外围路径，统一补 `expected/found`；联合期望类型用 `|` 连接（如 `string|bytes`、`string|number|bool|bytes|unit`），字符串数组用 `array<string>`。
+- **外围 handle 补标识**：sqlite 库、ffi 库/函数、buf、mmap/view、socket、通道、线程、锁等句柄错误附 `handle_id` 与 `found` 类型；句柄 id 为对应句柄表的整数键。
+- **仍不强制 detail 的类别**：encode（解析/编解码失败）、state（时序/取值范围/枚举/成对参数）、divzero、runtime（宿主外部失败/未知指令/步数深度上限）仍以类别码 + message 为准；bounds 越界保持 index/length。模块级辅助函数同样经运行时延迟解析取类型标签。
+- 覆盖统计：VM 内 206 处运行时抛错，154 处附结构化 detail；type 116、handle 30、bounds 5、undefined 3、state 2、divzero 2。
+
+## 24. v0.51 补充：运行时类别码与编译期诊断码对照索引
+
+两类错误通道并列在 facts 中：`diagnostic_errors`（编译期 `E_*` 静态诊断）与 `runtime_errors`（运行时类别码）。下表按问题主题对齐，供人或 AI 在生成、检查、修复时定位对应码。
+
+### 24.1 运行时类别 → 编译期诊断码
+
+| 运行时 code | 含义 | detail 字段 | 可能对应的编译期码 |
+| --- | --- | --- | --- |
+| `type` | 实参/算子/取值类型不符 | `expected` / `found`（单值或多值数组） | `E_TYPE_MISMATCH`、`E_ANY_UNNARROWED`、`E_BRANCH_TYPE`、`E_FIELD_MISSING` |
+| `bounds` | 下标/偏移越界 | `index` / `length` | 无（运行期长度/下标，静态不可知） |
+| `handle` | 句柄无效、已关闭或不存在 | `handle_id` / `found` | `E_CAPABILITY`（副作用档位未声明的前置拦截） |
+| `undefined` | 未定义函数/变量/缺键 | `name` 或 `key` | `E_UNDEFINED` |
+| `divzero` | 除零 / 取模基数为零 | — | 无 |
+| `encode` | 字符串/编解码/解析失败 | — | `E_PARSE`（源码解析侧）；外部输入解析无编译期码 |
+| `state` | 调用时序/取值范围/枚举/成对参数不合法 | — | `E_MATCH_EXHAUSTIVE`（穷尽匹配侧） |
+| `runtime` | 兜底：宿主外部失败、未知指令、步数/深度上限 | — | `E_LOAD`（多文件链接侧） |
+
+### 24.2 编译期诊断码 → 运行时类别
+
+| 编译期 code | 含义 | 失败阶段 | 漏过静态检查后可能落到的运行时 code |
+| --- | --- | --- | --- |
+| `E_PARSE` | 语法/词法/形式不合法 | 解析 | `runtime`（输入侧为 `encode`） |
+| `E_SIGNATURE` | 签名/命名冲突、标注缺失、变体重复 | 签名检查 | `type` / `undefined` |
+| `E_FIELD_MISSING` | 结构体字段不存在或对象非结构体 | 类型检查 | `type` |
+| `E_TYPE_MISMATCH` | 实参/分支/算子类型不一致（带 expected/found） | 类型检查 | `type` |
+| `E_UNDEFINED` | 未定义函数/变量/标识符 | 符号检查 | `undefined` |
+| `E_BRANCH_TYPE` | if/match 各分支返回类型不兼容 | 类型检查 | `type` |
+| `E_CAPABILITY` | 用到未在 `(needs ...)` 声明的副作用档位 | 能力检查 | `handle` / `state` |
+| `E_MATCH_EXHAUSTIVE` | result/enum 匹配缺臂、重复或不穷尽 | 穷尽检查 | `state` / `undefined`（unwrap/取缺键） |
+| `E_ANY_UNNARROWED` | `any` 进入运算前未显式收窄 | 窄化检查 | `type` |
+| `E_LOAD` | import 打不开、循环导入或链接失败 | 加载链接 | `runtime` |
+
+### 24.3 使用约定
+
+- 编译期码在 `cli.py` 输出的 `diagnostics` 中逐条给出；运行时码在 `run.py` stderr 与 `--test` 结果中以 `jig/runtime-error` 对象给出。
+- 对照表是主题级映射，不是一一对应：同一主题在编译期被拦截时不产生运行时错误；静态放行后到运行期才暴露时，按实际取值归类。
+- 机器可读目录以 facts 内 `diagnostic_errors` / `runtime_errors` 为准，本表为人工索引，二者描述/建议字段保持单一来源（`errors.py`）。
+
+## 25. v0.52：state / encode 类结构化 detail 细化
+
+在 type/handle/bounds/undefined 既有 detail 约定之外，把 `state` 与 `encode` 两类运行时错误补上可机读字段，便于 AI 程序化解析约束名、取值与编解码格式。
+
+### 25.1 state 类 detail 约定
+
+统一以 `constraint` 标识约束名，再附约束相关取值；类别仍为 `state`。
+
+| constraint | 含义 | 附加字段 |
+|---|---|---|
+| `even-pairs` | map 构造键值成对、参数须为偶数 | `count`（实参个数） |
+| `lo<hi` | 随机区间下界须小于上界 | `lo`、`hi` |
+| `enum` | 取值须落在合法枚举内 | `allowed`（合法值数组）、`got`（实际值） |
+| `comparable-elements` | 数组元素须同类型可比较 | `allowed`（允许的元素类型） |
+| `non-negative` | 数值/位移/小数位数须非负 | `value`（普通数值）或 `shift`（位移量） |
+| `call-depth` | 调用深度达到上限 | `limit`（深度上限） |
+| `channel-open` | 通道已关闭，不可再发送 | 无附加字段 |
+| `builtin-not-callable-value` | 内置名不可作为函数值传参 | 无附加字段 |
+
+### 25.2 encode 类 detail 约定
+
+统一以 `format` 标识编解码格式，`stage` 标识所处阶段；类别仍为 `encode`。
+
+| format | stage | 触发点 |
+|---|---|---|
+| `date` | `encode` | 日期格式化（`date-format`）失败 |
+| `csv` | `parse` | CSV 行解析失败（`csv-parse-line`） |
+| `json` | `encode` | JSON 序列化（`json-dumps` / `json-dumps-indent`）失败 |
+| `utf-8` | `decode` | 字节串不是合法 UTF-8（`bytes-to-string`） |
+
+### 25.3 归类与拆分调整
+
+- 闭包捕获失败（自由变量不在当前作用域）改归 `undefined`，detail 带 `name`；原 state 兜底仅作用于未显式归类的同类残留。
+- 类型不符与取值约束拆开：同一参数先判类型（不符走 `type`，带 `expected`/`found`），再判非负等取值约束（违例走 `state`，带 `constraint`/`value`）。典型点：`sleep-ms`、`fmt-float`。
+- result 侧 `err` 字符串消息、宿主外部失败（ffi-call/ffi-buf、未知指令、步数上限）维持 `runtime`，不并入本批 detail 约定。

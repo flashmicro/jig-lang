@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import base64
 import binascii
 import gzip
@@ -21,10 +20,8 @@ import random
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import mmap as _mmap
 import socket as _socket
@@ -33,6 +30,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from fsbackend import HostFS
+from errors import CODES as ERROR_CODES, code_info
+
 
 def _prim_raw(x: Any, prim: str) -> bytes:
     """把 string / bytes 值统一成 raw bytes；其它类型报错。"""
@@ -40,7 +40,8 @@ def _prim_raw(x: Any, prim: str) -> bytes:
         return x[1]
     if isinstance(x, str):
         return x.encode("utf-8")
-    raise VMRuntimeError(f"{prim} 要求字符串或 bytes: {x!r}")
+    raise VMRuntimeError(f"{prim} 要求字符串或 bytes: {x!r}", "type",
+                         {"expected": "string|bytes", "found": VM.type_name(x)})
 
 
 _SQLITE = {"lib": None}
@@ -139,7 +140,8 @@ def _sqlite_bind(lib, stmt, params) -> list:
             rc = lib.sqlite3_bind_blob(stmt, i, ctypes.cast(buf, ctypes.c_void_p) if buf else None,
                                        len(blob), _SQLITE_TRANSIENT)
         else:
-            raise VMRuntimeError(f"sqlite 参数只支持 string/num/bool/bytes/unit，得到: {v!r}")
+            raise VMRuntimeError(f"sqlite 参数只支持 string/num/bool/bytes/unit，得到: {v!r}", "type",
+                                 {"expected": "string|number|bool|bytes|unit", "found": VM.type_name(v)})
         if rc != SQLITE_OK:
             raise VMRuntimeError(f"sqlite 参数 {i} 绑定失败 rc={rc}")
     return keep
@@ -152,7 +154,61 @@ def _sqlite_err(lib, db, rc: int) -> str:
 
 
 class VMRuntimeError(Exception):
-    pass
+    """运行时异常。`code` 为可机读错误类别，便于 AI 程序化解析并自动重试修复。
+
+    类别码：
+    - type      类型不符（要求某类型，得到另一类型）
+    - bounds    下标/长度/偏移越界
+    - handle    系统句柄无效、已关闭或不存在
+    - undefined 未定义的函数/变量/键
+    - divzero   除零 / 取模除零
+    - encode    编码 / 解析 / 格式转换失败
+    - state     调用时序或内部状态不合法（如通道已关闭、map 键值不成对）
+    - runtime   兜底：未能归入以上类别
+    """
+
+    CODES = ERROR_CODES
+
+    # 关键词兜底归类：调用方未显式传 code 时按消息特征推断；显式传入的类别优先。
+    _ENC_KEYS = ("解析失败", "不是合法 UTF-8", "解码", "格式失败", "date-format 失败",
+                 "date-parse", "csv-parse", "base64", "hex-decode", "gzip-decompress",
+                 "json-dumps 失败", "json-dumps-indent 失败")
+    _STATE_KEYS = ("偶数个", "不可比较", "位移量不能为负", "等级只能是", "宽度只支持",
+                   "通道已关闭", "不能作为函数值传参", "不在当前作用域", "调用深度")
+    _HANDLE_KEYS = ("句柄", "已关闭或不存在")
+
+    @staticmethod
+    def _infer_code(message: str) -> str:
+        m = message
+        if "除零" in m or "取模除零" in m:
+            return "divzero"
+        if "越界" in m or "下标" in m:
+            return "bounds"
+        if "未定义" in m or "缺键" in m:
+            return "undefined"
+        if any(k in m for k in VMRuntimeError._HANDLE_KEYS):
+            return "handle"
+        if any(k in m for k in VMRuntimeError._ENC_KEYS):
+            return "encode"
+        if any(k in m for k in VMRuntimeError._STATE_KEYS):
+            return "state"
+        if any(k in m for k in ("要求", "得到", "不是", "必须是", "只支持", "应为")):
+            return "type"
+        return "runtime"
+
+    def __init__(self, message: str, code: str | None = None, detail: Any = None):
+        super().__init__(message)
+        self.message = message
+        inferred = self._infer_code(message) if code is None else code
+        self.code = inferred if inferred in self.CODES else "runtime"
+        self.detail = detail
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"code": self.code, "message": self.message,
+                             "suggestion": code_info(self.code)["suggestion"]}
+        if self.detail is not None:
+            d["detail"] = self.detail
+        return d
 
 
 class _Chan:
@@ -169,7 +225,8 @@ class _Chan:
             while self.cap > 0 and len(self.q) >= self.cap and not self.closed:
                 self.cv.wait()
             if self.closed:
-                raise VMRuntimeError("chan-send 失败：通道已关闭")
+                raise VMRuntimeError("chan-send 失败：通道已关闭", "state",
+                                     {"constraint": "channel-open"})
             self.q.append(v)
             self.cv.notify_all()
 
@@ -609,6 +666,11 @@ def value_to_json(v: Any, seen: set[int] | None = None) -> Any:
                 return {str(k): value_to_json(x, seen) for k, x in v[2].items()}
             if v[0] in ("ok", "err"):
                 return {v[0]: value_to_json(v[1], seen)}
+            if v[0] == "variant":
+                if not v[3]:
+                    return {"enum": v[1], "tag": v[2]}
+                return {"enum": v[1], "tag": v[2],
+                        "payload": [value_to_json(x, seen) for x in v[3]]}
         finally:
             seen.discard(id(v))
     raise ValueError(f"无法序列化的值: {v!r}")
@@ -632,7 +694,12 @@ LINE_LIMIT = 1 << 20
 class VM:
     def __init__(self, prog: dict[str, Any], argv: list[str] | None = None,
                  stdin: Any = None, env: dict[str, str] | None = None,
-                 shared: dict[str, Any] | None = None):
+                 shared: dict[str, Any] | None = None,
+                 step_limit: int = 2_000_000,
+                 call_depth_limit: int = 256,
+                 clock: float | None = None,
+                 seed: int | None = None,
+                 fs: Any = None):
         self.prog = prog
         self.functions = prog["functions"]
         self.structs = prog["structs"]
@@ -647,6 +714,12 @@ class VM:
         self.argv: list[str] = list(argv or [])
         self.stdin = stdin if stdin is not None else sys.stdin
         self.env: dict[str, str] = dict(env or {})
+        # 确定性环境：virtual_clock 为 None 时走真实墙钟；注入后 now/advance 均用虚拟时钟，
+        # sleep-ms 只推进虚拟时钟、不真实睡眠。seed 不为 None 时固定随机种子。
+        self.virtual_clock: float | None = float(clock) if clock is not None else None
+        # 可注入文件系统后端：默认宿主真实磁盘；测试隔离时注入 MemFS，
+        # 读写不碰宿主磁盘、用例互不污染。
+        self.fs = fs if fs is not None else HostFS()
         # 流式读句柄表：句柄值只暴露整数 id，真文件对象留在 VM 里，避免被 to-string/eq 触碰
         self.readers: dict[int, Any] = {}
         # 独占文件锁句柄（fcntl.flock）：锁必须活在本进程，不能像 exec 那样交给子进程
@@ -659,6 +732,13 @@ class VM:
             "ffi_libs": {}, "ffi_fns": {}, "bufs": {}, "n": 1,
             "rand": random.Random(), "dbs": {},
         }
+        if seed is not None:
+            self.shared["rand"].seed(seed)
+        # 有界性兜底：单跑指令步数上限与调用深度上限，超限转为结构化运行时错误，
+        # 避免 AI 生成的死循环 / 失控递归把 runner 挂住。可用构造参数覆盖。
+        self.step_limit = step_limit
+        self.call_depth_limit = call_depth_limit
+        self.step_count = 0
 
     def run(self, entry: str | None = None, argv: list[str] | None = None,
             stdin: Any = None, env: dict[str, str] | None = None) -> Any:
@@ -682,9 +762,11 @@ class VM:
     @staticmethod
     def _reader_id(prim: str, h: Any, tag: str | None) -> int | None:
         if not (isinstance(h, tuple) and h[0] in ("reader", "binreader")):
-            raise VMRuntimeError(f"{prim} 要求 {tag or 'reader/binreader'} 句柄: {h!r}")
+            raise VMRuntimeError(f"{prim} 要求 {tag or 'reader/binreader'} 句柄: {h!r}", "handle",
+                                 {"expected": "handle", "found": VM.type_name(h)})
         if tag is not None and h[0] != tag:
-            raise VMRuntimeError(f"{prim} 要求 {tag} 句柄，得到 {h[0]}: {h!r}")
+            raise VMRuntimeError(f"{prim} 要求 {tag} 句柄，得到 {h[0]}: {h!r}", "handle",
+                                 {"expected": tag, "found": h[0], "handle_id": h[1]})
         return h[1]
 
     # ---------- v0.34 批4：极简 HTTP/1.1 服务端 ----------
@@ -782,7 +864,11 @@ class VM:
     def call(self, name: str, args: list[Any],
              env: dict[str, list[Any]] | None = None) -> None:
         if name not in self.functions:
-            raise VMRuntimeError(f"未定义函数: {name}")
+            raise VMRuntimeError(f"未定义函数: {name}", "undefined", {"name": name})
+        if len(self.calls) >= self.call_depth_limit:
+            raise VMRuntimeError(
+                f"调用深度超过上限 {self.call_depth_limit}（可能是无限递归）", "state",
+                {"constraint": "call-depth", "limit": self.call_depth_limit})
         saved = (self.func, self.pc, dict(self.locals), list(self.stack))
         self.calls.append(saved)
         self.func = name
@@ -796,6 +882,10 @@ class VM:
         while True:
             if self.pc >= len(instrs):
                 return
+            self.step_count += 1
+            if self.step_count > self.step_limit:
+                raise VMRuntimeError(
+                    f"指令步数超过上限 {self.step_limit}（可能是死循环）")
             op = instrs[self.pc]
             self.pc += 1
             self.execute(op)
@@ -808,7 +898,7 @@ class VM:
             self.stack.append(op[1])
         elif code == "LOAD":
             if op[1] not in self.locals:
-                raise VMRuntimeError(f"未定义局部变量: {op[1]}")
+                raise VMRuntimeError(f"未定义局部变量: {op[1]}", "undefined", {"name": op[1]})
             self.stack.append(self.locals[op[1]][0])
         elif code == "STORE":
             v = self.stack.pop()
@@ -825,7 +915,8 @@ class VM:
             for n in free:
                 cell = self.locals.get(n)
                 if cell is None:
-                    raise VMRuntimeError(f"闭包捕获失败：{n} 不在当前作用域")
+                    raise VMRuntimeError(f"闭包捕获失败：{n} 不在当前作用域", "undefined",
+                                         {"name": n})
                 env[n] = cell
             self.stack.append(("fn", name, env))
         elif code == "PUSH_FN":
@@ -835,9 +926,11 @@ class VM:
             args = [self.stack.pop() for _ in range(arity)][::-1]
             fnv = self.stack.pop()
             if not (isinstance(fnv, tuple) and fnv[0] == "fn"):
-                raise VMRuntimeError(f"call 要求函数值，得到: {fnv!r}")
+                raise VMRuntimeError(f"call 要求函数值，得到: {fnv!r}", "type",
+                                     {"expected": "function", "found": VM.type_name(fnv)})
             if fnv[1] == "assert-eq":
-                raise VMRuntimeError("assert-eq/print 等内置名不能作为函数值传参")
+                raise VMRuntimeError("assert-eq/print 等内置名不能作为函数值传参", "state",
+                                     {"constraint": "builtin-not-callable-value"})
             self.call(fnv[1], args, fnv[2] if len(fnv) > 2 else None)
         elif code == "CALL":
             _, name, arity = op
@@ -848,7 +941,8 @@ class VM:
             elif name == "argv":
                 idx = args[0]
                 if not isinstance(idx, int) or idx < 0 or idx >= len(self.argv):
-                    raise VMRuntimeError(f"argv 越界: {idx}（共 {len(self.argv)} 个）")
+                    raise VMRuntimeError(f"argv 越界: {idx}（共 {len(self.argv)} 个）", "bounds",
+                                         {"index": idx, "length": len(self.argv)})
                 self.stack.append(self.argv[idx])
             elif name == "argc":
                 self.stack.append(len(self.argv))
@@ -873,6 +967,18 @@ class VM:
             vals = [self.stack.pop() for _ in range(arity)][::-1]
             fields = list(self.structs[name].keys())
             self.stack.append(("struct", name, dict(zip(fields, vals))))
+        elif code == "NEW_VARIANT":
+            _, enum_name, variant, arity = op
+            vals = [self.stack.pop() for _ in range(arity)][::-1]
+            self.stack.append(("variant", enum_name, variant, vals))
+        elif code == "VARIANT_TAG":
+            v = self.stack.pop()
+            self.stack.append(v[2] if isinstance(v, tuple) and v[0] == "variant" else None)
+        elif code == "VARIANT_FIELD":
+            _, j = op
+            v = self.stack.pop()
+            vals = v[3] if isinstance(v, tuple) and v[0] == "variant" else []
+            self.stack.append(vals[j] if j < len(vals) else None)
         elif code == "OK":
             v = self.stack.pop()
             self.stack.append(("ok", v))
@@ -892,6 +998,12 @@ class VM:
             if not (isinstance(r, tuple) and r[0] == "err"):
                 raise VMRuntimeError(f"unwrap-err 失败（结果为 ok）: {r}")
             self.stack.append(r[1])
+        elif code == "RESULT_OK":
+            r = self.stack.pop()
+            self.stack.append(r[1] if isinstance(r, tuple) and r[0] == "ok" else None)
+        elif code == "RESULT_ERR":
+            r = self.stack.pop()
+            self.stack.append(r[1] if isinstance(r, tuple) and r[0] == "err" else None)
         elif code == "NEW_ARRAY":
             _, arity = op
             vals = [self.stack.pop() for _ in range(arity)][::-1]
@@ -900,41 +1012,48 @@ class VM:
             idx = self.stack.pop()
             arr = self.stack.pop()
             if not isinstance(arr, list):
-                raise VMRuntimeError(f"索引对象不是数组: {arr}")
+                raise VMRuntimeError(f"索引对象不是数组: {arr}", "type",
+                                     {"expected": "array", "found": VM.type_name(arr)})
             if not isinstance(idx, int) or idx < 0 or idx >= len(arr):
-                print(f"[DBG] INDEX 越界 idx={idx} len={len(arr)} func={self.func} 调用链=" + " <- ".join(c[0] for c in self.calls[-8:]), file=sys.stderr)
-                raise VMRuntimeError(f"索引越界: {idx} / {len(arr)}")
+                raise VMRuntimeError(f"索引越界: {idx} / {len(arr)}", "bounds",
+                                     {"index": idx, "length": len(arr)})
             self.stack.append(arr[idx])
         elif code == "PUSH_ARR":
             val, arr = self.stack.pop(), self.stack.pop()
             if not isinstance(arr, list):
-                raise VMRuntimeError(f"push 目标不是数组: {arr}")
+                raise VMRuntimeError(f"push 目标不是数组: {arr}", "type",
+                                     {"expected": "array", "found": VM.type_name(arr)})
             arr.append(val)
             self.stack.append(None)
         elif code == "ARR_SET":
             val, idx, arr = self.stack.pop(), self.stack.pop(), self.stack.pop()
             if not isinstance(arr, list):
-                raise VMRuntimeError(f"arr-set 目标不是数组: {arr}")
+                raise VMRuntimeError(f"arr-set 目标不是数组: {arr}", "type",
+                                     {"expected": "array", "found": VM.type_name(arr)})
             if not isinstance(idx, int) or idx < 0 or idx >= len(arr):
-                raise VMRuntimeError(f"arr-set 索引越界: {idx}")
+                raise VMRuntimeError(f"arr-set 索引越界: {idx}", "bounds",
+                                     {"index": idx, "length": len(arr)})
             arr[idx] = val
             self.stack.append(None)
         elif code == "ARR_LEN":
             arr = self.stack.pop()
             if not isinstance(arr, list):
-                raise VMRuntimeError(f"arr-len 要求数组: {arr}")
+                raise VMRuntimeError(f"arr-len 要求数组: {arr}", "type",
+                                     {"expected": "array", "found": VM.type_name(arr)})
             self.stack.append(len(arr))
         elif code == "NEW_MAP":
             n = op[1] if len(op) > 1 else 0
             if n:
                 if n % 2 != 0:
-                    raise VMRuntimeError("map 构造需要偶数个参数（键值成对）")
+                    raise VMRuntimeError("map 构造需要偶数个参数（键值成对）", "state",
+                                         {"constraint": "even-pairs", "count": n})
                 vals = [self.stack.pop() for _ in range(n)][::-1]
                 d: dict[Any, Any] = {}
                 for i in range(0, n, 2):
                     key = vals[i]
                     if not isinstance(key, str):
-                        raise VMRuntimeError(f"map 键必须是字符串: {key!r}")
+                        raise VMRuntimeError(f"map 键必须是字符串: {key!r}", "type",
+                                             {"expected": "string", "found": VM.type_name(key)})
                     d[key] = vals[i + 1]
                 self.stack.append(("map", d))
             else:
@@ -942,50 +1061,60 @@ class VM:
         elif code == "MAP_GET":
             key, m = self.stack.pop(), self.stack.pop()
             if not (isinstance(m, tuple) and m[0] == "map"):
-                raise VMRuntimeError(f"map-get 要求字典: {m}")
+                raise VMRuntimeError(f"map-get 要求字典: {m}", "type",
+                                     {"expected": "map", "found": VM.type_name(m)})
             if key not in m[1]:
-                raise VMRuntimeError(f"map-get 缺键: {key!r}")
+                raise VMRuntimeError(f"map-get 缺键: {key!r}", "undefined", {"key": key})
             self.stack.append(m[1][key])
         elif code == "MAP_SET":
             val, key, m = self.stack.pop(), self.stack.pop(), self.stack.pop()
             if not (isinstance(m, tuple) and m[0] == "map"):
-                raise VMRuntimeError(f"map-set 要求字典: {m}")
+                raise VMRuntimeError(f"map-set 要求字典: {m}", "type",
+                                     {"expected": "map", "found": VM.type_name(m)})
             m[1][key] = val
             self.stack.append(None)
         elif code == "MAP_HAS":
             key, m = self.stack.pop(), self.stack.pop()
             if not (isinstance(m, tuple) and m[0] == "map"):
-                raise VMRuntimeError(f"map-has 要求字典: {m}")
+                raise VMRuntimeError(f"map-has 要求字典: {m}", "type",
+                                     {"expected": "map", "found": VM.type_name(m)})
             self.stack.append(key in m[1])
         elif code == "MAP_KEYS":
             m = self.stack.pop()
             if not (isinstance(m, tuple) and m[0] == "map"):
-                raise VMRuntimeError(f"map-keys 要求字典: {m}")
+                raise VMRuntimeError(f"map-keys 要求字典: {m}", "type",
+                                     {"expected": "map", "found": VM.type_name(m)})
             self.stack.append([str(k) for k in m[1].keys()])
         elif code == "STR_COMPARE":
             b, a = self.stack.pop(), self.stack.pop()
             if not isinstance(a, str) or not isinstance(b, str):
-                raise VMRuntimeError(f"str-compare 要求两个字符串: {a!r} {b!r}")
+                raise VMRuntimeError(f"str-compare 要求两个字符串: {a!r} {b!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(a), VM.type_name(b)]})
             self.stack.append((a > b) - (a < b))
         elif code == "ARR_CONTAINS":
             v, arr = self.stack.pop(), self.stack.pop()
             if not isinstance(arr, list):
-                raise VMRuntimeError(f"arr-contains 要求数组: {arr}")
+                raise VMRuntimeError(f"arr-contains 要求数组: {arr}", "type",
+                                     {"expected": "array", "found": VM.type_name(arr)})
             self.stack.append(any(v == x for x in arr))
         elif code == "DATE_FORMAT":
             fmt, ts = self.stack.pop(), self.stack.pop()
             if isinstance(ts, bool) or not isinstance(ts, (int, float)):
-                raise VMRuntimeError(f"date-format 要求时间戳数字: {ts!r}")
+                raise VMRuntimeError(f"date-format 要求时间戳数字: {ts!r}", "type",
+                                     {"expected": "number", "found": VM.type_name(ts)})
             if not isinstance(fmt, str):
-                raise VMRuntimeError(f"date-format 要求格式字符串: {fmt!r}")
+                raise VMRuntimeError(f"date-format 要求格式字符串: {fmt!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(fmt)})
             try:
                 self.stack.append(time.strftime(fmt, time.localtime(ts)))
             except (ValueError, OSError) as e:
-                raise VMRuntimeError(f"date-format 失败: {e}") from None
+                raise VMRuntimeError(f"date-format 失败: {e}", "encode",
+                                     {"format": "date", "stage": "encode"}) from None
         elif code == "DATE_PARSE":
             fmt, text = self.stack.pop(), self.stack.pop()
             if not isinstance(fmt, str) or not isinstance(text, str):
-                raise VMRuntimeError(f"date-parse 要求两个字符串: {text!r} {fmt!r}")
+                raise VMRuntimeError(f"date-parse 要求两个字符串: {text!r} {fmt!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(text), VM.type_name(fmt)]})
             try:
                 self.stack.append(("ok", time.mktime(time.strptime(text, fmt))))
             except (ValueError, OverflowError) as e:
@@ -997,12 +1126,14 @@ class VM:
             elif isinstance(x, str):
                 raw = x.encode("utf-8")
             else:
-                raise VMRuntimeError(f"base64-encode 要求字符串或 bytes: {x!r}")
+                raise VMRuntimeError(f"base64-encode 要求字符串或 bytes: {x!r}", "type",
+                                     {"expected": "string|bytes", "found": VM.type_name(x)})
             self.stack.append(base64.b64encode(raw).decode("ascii"))
         elif code == "BASE64_DECODE":
             s0 = self.stack.pop()
             if not isinstance(s0, str):
-                raise VMRuntimeError(f"base64-decode 要求字符串: {s0!r}")
+                raise VMRuntimeError(f"base64-decode 要求字符串: {s0!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s0)})
             padded = s0 + "=" * (-len(s0) % 4)
             try:
                 self.stack.append(("ok", ("bytes", base64.b64decode(padded, validate=True))))
@@ -1017,13 +1148,15 @@ class VM:
             elif isinstance(x, str):
                 raw = x.encode("utf-8")
             else:
-                raise VMRuntimeError(f"gzip-compress 要求字符串或 bytes: {x!r}")
+                raise VMRuntimeError(f"gzip-compress 要求字符串或 bytes: {x!r}", "type",
+                                     {"expected": "string|bytes", "found": VM.type_name(x)})
             # mtime=0：同一输入永远同一字节，回归可逐字节比对
             self.stack.append(("bytes", gzip.compress(raw, compresslevel=9, mtime=0)))
         elif code == "GZIP_DECOMPRESS":
             b = self.stack.pop()
             if not (isinstance(b, tuple) and len(b) == 2 and b[0] == "bytes"):
-                raise VMRuntimeError(f"gzip-decompress 要求 bytes: {b!r}")
+                raise VMRuntimeError(f"gzip-decompress 要求 bytes: {b!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(b)})
             try:
                 self.stack.append(("ok", ("bytes", gzip.decompress(b[1]))))
             except (OSError, EOFError, gzip.BadGzipFile) as e:
@@ -1031,39 +1164,46 @@ class VM:
         elif code == "CSV_PARSE_LINE":
             s0 = self.stack.pop()
             if not isinstance(s0, str):
-                raise VMRuntimeError(f"csv-parse-line 要求字符串: {s0!r}")
+                raise VMRuntimeError(f"csv-parse-line 要求字符串: {s0!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s0)})
             try:
                 row = next(csv.reader([s0]))
             except csv.Error as e:
-                raise VMRuntimeError(f"csv-parse-line 解析失败: {e}") from None
+                raise VMRuntimeError(f"csv-parse-line 解析失败: {e}", "encode",
+                                     {"format": "csv", "stage": "parse"}) from None
             self.stack.append(list(row))
         elif code == "CSV_ESCAPE":
             s0 = self.stack.pop()
             if not isinstance(s0, str):
-                raise VMRuntimeError(f"csv-escape 要求字符串: {s0!r}")
+                raise VMRuntimeError(f"csv-escape 要求字符串: {s0!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s0)})
             buf = io.StringIO()
             csv.writer(buf, lineterminator="").writerow([s0])
             self.stack.append(buf.getvalue())
         elif code == "RAND_SEED":
             n = self.stack.pop()
             if isinstance(n, bool) or not isinstance(n, int):
-                raise VMRuntimeError(f"rand-seed 要求整数种子: {n!r}")
+                raise VMRuntimeError(f"rand-seed 要求整数种子: {n!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(n)})
             self.shared["rand"].seed(n)
             self.stack.append(None)
         elif code == "RAND_INT":
             hi, lo = self.stack.pop(), self.stack.pop()
             for v in (lo, hi):
                 if isinstance(v, bool) or not isinstance(v, int):
-                    raise VMRuntimeError(f"rand-int 要求整数边界: {lo!r} {hi!r}")
+                    raise VMRuntimeError(f"rand-int 要求整数边界: {lo!r} {hi!r}", "type",
+                                         {"expected": "int", "found": [VM.type_name(lo), VM.type_name(hi)]})
             if lo >= hi:
-                raise VMRuntimeError(f"rand-int 要求 lo < hi: {lo!r} {hi!r}")
+                raise VMRuntimeError(f"rand-int 要求 lo < hi: {lo!r} {hi!r}", "state",
+                                     {"constraint": "lo<hi", "lo": lo, "hi": hi})
             self.stack.append(self.shared["rand"].randrange(lo, hi))
         elif code == "RAND_FLOAT":
             self.stack.append(self.shared["rand"].random())
         elif code == "HEX_DECODE":
             src = self.stack.pop()
             if not isinstance(src, str):
-                raise VMRuntimeError(f"hex-decode 要求字符串: {src!r}")
+                raise VMRuntimeError(f"hex-decode 要求字符串: {src!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(src)})
             t = "".join(src.split())          # 容忍 hexdump 里的空格/换行
             if t[:2] in ("0x", "0X"):
                 t = t[2:]
@@ -1083,7 +1223,8 @@ class VM:
         elif code == "ZIP_LIST":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"zip-list 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"zip-list 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
                 with zipfile.ZipFile(path) as zf:
                     names = zf.namelist()
@@ -1093,7 +1234,8 @@ class VM:
         elif code == "ZIP_READ":
             entry, path = self.stack.pop(), self.stack.pop()
             if not isinstance(path, str) or not isinstance(entry, str):
-                raise VMRuntimeError(f"zip-read 要求两个字符串: {path!r} {entry!r}")
+                raise VMRuntimeError(f"zip-read 要求两个字符串: {path!r} {entry!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(path), VM.type_name(entry)]})
             try:
                 with zipfile.ZipFile(path) as zf:
                     data = zf.read(entry)
@@ -1105,14 +1247,17 @@ class VM:
         elif code == "ZIP_CREATE":
             entries, path = self.stack.pop(), self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"zip-create 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"zip-create 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             if not (isinstance(entries, tuple) and len(entries) == 2 and entries[0] == "map"):
-                raise VMRuntimeError(f"zip-create 要求 名字→内容 的字典: {entries!r}")
+                raise VMRuntimeError(f"zip-create 要求 名字→内容 的字典: {entries!r}", "type",
+                                     {"expected": "map", "found": VM.type_name(entries)})
             try:
                 with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
                     for name, val in entries[1].items():
                         if not isinstance(name, str):
-                            raise VMRuntimeError(f"zip-create 条目名要求字符串: {name!r}")
+                            raise VMRuntimeError(f"zip-create 条目名要求字符串: {name!r}", "type",
+                                                 {"expected": "string", "found": VM.type_name(name)})
                         info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
                         info.compress_type = zipfile.ZIP_DEFLATED
                         info.external_attr = 0o644 << 16
@@ -1123,7 +1268,8 @@ class VM:
         elif code == "TAR_LIST":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"tar-list 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"tar-list 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
                 with tarfile.open(path) as tf:
                     names = tf.getnames()
@@ -1133,7 +1279,8 @@ class VM:
         elif code == "TAR_READ":
             entry, path = self.stack.pop(), self.stack.pop()
             if not isinstance(path, str) or not isinstance(entry, str):
-                raise VMRuntimeError(f"tar-read 要求两个字符串: {path!r} {entry!r}")
+                raise VMRuntimeError(f"tar-read 要求两个字符串: {path!r} {entry!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(path), VM.type_name(entry)]})
             try:
                 with tarfile.open(path) as tf:
                     member = tf.getmember(entry)
@@ -1147,14 +1294,17 @@ class VM:
         elif code == "TAR_CREATE":
             entries, path = self.stack.pop(), self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"tar-create 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"tar-create 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             if not (isinstance(entries, tuple) and len(entries) == 2 and entries[0] == "map"):
-                raise VMRuntimeError(f"tar-create 要求 名字→内容 的字典: {entries!r}")
+                raise VMRuntimeError(f"tar-create 要求 名字→内容 的字典: {entries!r}", "type",
+                                     {"expected": "map", "found": VM.type_name(entries)})
             try:
                 with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as tf:
                     for name, val in entries[1].items():
                         if not isinstance(name, str):
-                            raise VMRuntimeError(f"tar-create 条目名要求字符串: {name!r}")
+                            raise VMRuntimeError(f"tar-create 条目名要求字符串: {name!r}", "type",
+                                                 {"expected": "string", "found": VM.type_name(name)})
                         raw = _prim_raw(val, "tar-create")
                         info = tarfile.TarInfo(name)
                         info.size = len(raw)
@@ -1167,7 +1317,8 @@ class VM:
         elif code == "SQLITE_OPEN":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"sqlite-open 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"sqlite-open 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             lib = _sqlite_lib()
             handle = ctypes.c_void_p()
             rc = lib.sqlite3_open_v2(path.encode("utf-8"), ctypes.byref(handle),
@@ -1187,11 +1338,14 @@ class VM:
             sql, hid = self.stack.pop(), self.stack.pop()
             db = self.shared["dbs"].get(hid) if isinstance(hid, int) else None
             if db is None:
-                raise VMRuntimeError(f"sqlite-exec-params 要求有效的库句柄: {hid!r}")
+                raise VMRuntimeError(f"sqlite-exec-params 要求有效的库句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             if not isinstance(sql, str):
-                raise VMRuntimeError(f"sqlite-exec-params 要求 SQL 字符串: {sql!r}")
+                raise VMRuntimeError(f"sqlite-exec-params 要求 SQL 字符串: {sql!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(sql)})
             if not isinstance(args, list):
-                raise VMRuntimeError(f"sqlite-exec-params 要求参数数组: {args!r}")
+                raise VMRuntimeError(f"sqlite-exec-params 要求参数数组: {args!r}", "type",
+                                     {"expected": "array", "found": VM.type_name(args)})
             lib = _sqlite_lib()
             stmt = ctypes.c_void_p()
             rc = lib.sqlite3_prepare_v2(db, sql.encode("utf-8"), -1, ctypes.byref(stmt), None)
@@ -1214,11 +1368,14 @@ class VM:
             sql, hid = self.stack.pop(), self.stack.pop()
             db = self.shared["dbs"].get(hid) if isinstance(hid, int) else None
             if db is None:
-                raise VMRuntimeError(f"sqlite-query-params 要求有效的库句柄: {hid!r}")
+                raise VMRuntimeError(f"sqlite-query-params 要求有效的库句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             if not isinstance(sql, str):
-                raise VMRuntimeError(f"sqlite-query-params 要求 SQL 字符串: {sql!r}")
+                raise VMRuntimeError(f"sqlite-query-params 要求 SQL 字符串: {sql!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(sql)})
             if not isinstance(args, list):
-                raise VMRuntimeError(f"sqlite-query-params 要求参数数组: {args!r}")
+                raise VMRuntimeError(f"sqlite-query-params 要求参数数组: {args!r}", "type",
+                                     {"expected": "array", "found": VM.type_name(args)})
             lib = _sqlite_lib()
             stmt = ctypes.c_void_p()
             rc = lib.sqlite3_prepare_v2(db, sql.encode("utf-8"), -1, ctypes.byref(stmt), None)
@@ -1271,9 +1428,11 @@ class VM:
             sql, hid = self.stack.pop(), self.stack.pop()
             db = self.shared["dbs"].get(hid) if isinstance(hid, int) else None
             if db is None:
-                raise VMRuntimeError(f"sqlite-exec 要求有效的库句柄: {hid!r}")
+                raise VMRuntimeError(f"sqlite-exec 要求有效的库句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             if not isinstance(sql, str):
-                raise VMRuntimeError(f"sqlite-exec 要求 SQL 字符串: {sql!r}")
+                raise VMRuntimeError(f"sqlite-exec 要求 SQL 字符串: {sql!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(sql)})
             lib = _sqlite_lib()
             stmt = ctypes.c_void_p()
             rc = lib.sqlite3_prepare_v2(db, sql.encode("utf-8"), -1, ctypes.byref(stmt), None)
@@ -1292,9 +1451,11 @@ class VM:
             sql, hid = self.stack.pop(), self.stack.pop()
             db = self.shared["dbs"].get(hid) if isinstance(hid, int) else None
             if db is None:
-                raise VMRuntimeError(f"sqlite-query 要求有效的库句柄: {hid!r}")
+                raise VMRuntimeError(f"sqlite-query 要求有效的库句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             if not isinstance(sql, str):
-                raise VMRuntimeError(f"sqlite-query 要求 SQL 字符串: {sql!r}")
+                raise VMRuntimeError(f"sqlite-query 要求 SQL 字符串: {sql!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(sql)})
             lib = _sqlite_lib()
             stmt = ctypes.c_void_p()
             rc = lib.sqlite3_prepare_v2(db, sql.encode("utf-8"), -1, ctypes.byref(stmt), None)
@@ -1334,12 +1495,37 @@ class VM:
                     lib.sqlite3_finalize(stmt)
                 self.stack.append(("ok", rows))
         elif code == "NOW":
-            self.stack.append(time.time())
+            self.stack.append(self.virtual_clock if self.virtual_clock is not None
+                              else time.time())
+        elif code == "CLOCK_SET":
+            t = self.stack.pop()
+            if isinstance(t, bool) or not isinstance(t, (int, float)):
+                raise VMRuntimeError(f"clock-set 需要数值秒数: {t!r}", "type",
+                                     {"expected": "number", "found": VM.type_name(t)})
+            self.virtual_clock = float(t)
+            self.stack.append(None)
+        elif code == "CLOCK_ADVANCE":
+            ms = self.stack.pop()
+            if isinstance(ms, bool) or not isinstance(ms, int):
+                raise VMRuntimeError(f"clock-advance 需要整数毫秒: {ms!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(ms)})
+            if self.virtual_clock is None:
+                self.virtual_clock = time.time()
+            self.virtual_clock += ms / 1000.0
+            self.stack.append(None)
         elif code == "SLEEP_MS":
             ms = self.stack.pop()
-            if not isinstance(ms, int) or isinstance(ms, bool) or ms < 0:
-                raise VMRuntimeError(f"sleep-ms 需要非负整数毫秒: {ms!r}")
-            time.sleep(ms / 1000)
+            if not isinstance(ms, int) or isinstance(ms, bool):
+                raise VMRuntimeError(f"sleep-ms 需要非负整数毫秒: {ms!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(ms)})
+            if ms < 0:
+                raise VMRuntimeError(f"sleep-ms 需要非负整数毫秒: {ms!r}", "state",
+                                     {"constraint": "non-negative", "value": ms})
+            if self.virtual_clock is not None:
+                # 确定性模式：只推进虚拟时钟，不真实睡眠
+                self.virtual_clock += ms / 1000.0
+            else:
+                time.sleep(ms / 1000)
             self.stack.append(None)
         elif code == "READ_LINE":
             line = self.stdin.readline()
@@ -1350,9 +1536,10 @@ class VM:
         elif code == "OPEN_READ":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"open-read 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"open-read 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                f = open(path, "r", encoding="utf-8")
+                f = self.fs.open_read_text(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
                 f = None
@@ -1366,7 +1553,8 @@ class VM:
             rid = self._reader_id("reader-next", h, "reader")
             f = self.readers.get(rid) if rid is not None else None
             if f is None:
-                raise VMRuntimeError(f"reader-next 句柄已关闭或不存在: {h!r}")
+                raise VMRuntimeError(f"reader-next 句柄已关闭或不存在: {h!r}", "handle",
+                                     {"handle_id": rid})
             line = f.readline(LINE_LIMIT + 1)
             if line == "":
                 self.stack.append(("err", "eof"))
@@ -1394,9 +1582,10 @@ class VM:
         elif code == "OPEN_READ_BYTES":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"open-read-bytes 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"open-read-bytes 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                f = open(path, "rb")
+                f = self.fs.open_read_bytes(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
                 f = None
@@ -1410,9 +1599,11 @@ class VM:
             rid = self._reader_id("binreader-chunk", h, "binreader")
             f = self.readers.get(rid) if rid is not None else None
             if f is None:
-                raise VMRuntimeError(f"binreader-chunk 句柄已关闭或不存在: {h!r}")
+                raise VMRuntimeError(f"binreader-chunk 句柄已关闭或不存在: {h!r}", "handle",
+                                     {"handle_id": rid})
             if not isinstance(n, int) or isinstance(n, bool):
-                raise VMRuntimeError(f"binreader-chunk 大小必须是 int: {n!r}")
+                raise VMRuntimeError(f"binreader-chunk 大小必须是 int: {n!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(n)})
             if n <= 0:
                 self.stack.append(("err", f"chunk 大小必须是正整数: {n}"))
             else:
@@ -1434,8 +1625,7 @@ class VM:
         elif code == "READ_FILE":
             path = self.stack.pop()
             try:
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
+                text = self.fs.read_text(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
             except UnicodeDecodeError as e:
@@ -1446,57 +1636,55 @@ class VM:
         elif code == "READ_LINES":
             path = self.stack.pop()
             try:
-                with open(path, encoding="utf-8") as f:
-                    text = f.read()
+                lines = self.fs.read_lines(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
             except UnicodeDecodeError as e:
                 self.stack.append(("err", f"不是 UTF-8 文本（二进制请用 read-file-bytes）: {e}"))
             else:
-                lines = text.split("\n")
-                if lines and lines[-1] == "":
-                    lines.pop()
-                self.stack.append(("ok", [ln[:-1] if ln.endswith("\r") else ln for ln in lines]))
+                self.stack.append(("ok", lines))
         elif code == "READ_FILE_BYTES":
             path = self.stack.pop()
             try:
-                with open(path, "rb") as f:
-                    self.stack.append(("ok", ("bytes", f.read())))
+                self.stack.append(("ok", ("bytes", self.fs.read_bytes(path))))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "WRITE_FILE_BYTES":
             data, path = self.stack.pop(), self.stack.pop()
             if not (isinstance(data, tuple) and data[0] == "bytes"):
-                raise VMRuntimeError(f"write-file-bytes 要 bytes，得到: {data!r}")
+                raise VMRuntimeError(f"write-file-bytes 要 bytes，得到: {data!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(data)})
             try:
-                with open(path, "wb") as f:
-                    f.write(data[1])
+                self.fs.write_bytes(path, data[1])
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "SHA256_FILE":
             path = self.stack.pop()
             try:
-                with open(path, "rb") as f:
-                    self.stack.append(("ok", hashlib.sha256(f.read()).hexdigest()))
+                self.stack.append(("ok", hashlib.sha256(self.fs.read_bytes(path)).hexdigest()))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "BYTES_FROM_STRING":
             s0 = self.stack.pop()
             if not isinstance(s0, str):
-                raise VMRuntimeError(f"bytes-from-string 要求字符串: {s0!r}")
+                raise VMRuntimeError(f"bytes-from-string 要求字符串: {s0!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s0)})
             self.stack.append(("bytes", s0.encode("utf-8")))
         elif code == "BYTES_LEN":
             data = self.stack.pop()
             if not (isinstance(data, tuple) and data[0] == "bytes"):
-                raise VMRuntimeError(f"bytes-len 要求 bytes: {data!r}")
+                raise VMRuntimeError(f"bytes-len 要求 bytes: {data!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(data)})
             self.stack.append(len(data[1]))
         elif code == "BYTES_SLICE":
             end, start, data = self.stack.pop(), self.stack.pop(), self.stack.pop()
             if not (isinstance(data, tuple) and data[0] == "bytes"):
-                raise VMRuntimeError(f"bytes-slice 要求 bytes: {data!r}")
+                raise VMRuntimeError(f"bytes-slice 要求 bytes: {data!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(data)})
             if not isinstance(start, int) or not isinstance(end, int):
-                raise VMRuntimeError(f"bytes-slice 下标必须是 int: {start!r} {end!r}")
+                raise VMRuntimeError(f"bytes-slice 下标必须是 int: {start!r} {end!r}", "type",
+                                     {"expected": "int", "found": [VM.type_name(start), VM.type_name(end)]})
             raw = data[1]
             lo = max(0, min(start, len(raw)))
             hi = max(lo, min(end, len(raw)))
@@ -1504,124 +1692,97 @@ class VM:
         elif code == "BYTES_AT":
             idx, data = self.stack.pop(), self.stack.pop()
             if not (isinstance(data, tuple) and data[0] == "bytes"):
-                raise VMRuntimeError(f"bytes-at 要求 bytes: {data!r}")
+                raise VMRuntimeError(f"bytes-at 要求 bytes: {data!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(data)})
             if not isinstance(idx, int):
-                raise VMRuntimeError(f"bytes-at 下标必须是 int: {idx!r}")
+                raise VMRuntimeError(f"bytes-at 下标必须是 int: {idx!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(idx)})
             raw = data[1]
             if idx < 0 or idx >= len(raw):
-                raise VMRuntimeError(f"bytes-at 索引越界: {idx}（长度 {len(raw)}）")
+                raise VMRuntimeError(f"bytes-at 索引越界: {idx}（长度 {len(raw)}）", "bounds",
+                                     {"index": idx, "length": len(raw)})
             self.stack.append(raw[idx])
         elif code == "BYTES_CONCAT":
             b, a = self.stack.pop(), self.stack.pop()
             if not (isinstance(a, tuple) and a[0] == "bytes") or \
                not (isinstance(b, tuple) and b[0] == "bytes"):
-                raise VMRuntimeError(f"bytes-concat 要求两个 bytes: {a!r} {b!r}")
+                raise VMRuntimeError(f"bytes-concat 要求两个 bytes: {a!r} {b!r}", "type",
+                                     {"expected": "bytes", "found": [VM.type_name(a), VM.type_name(b)]})
             self.stack.append(("bytes", a[1] + b[1]))
         elif code == "WRITE_FILE":
             content, path = self.stack.pop(), self.stack.pop()
             try:
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write(content)
+                self.fs.write_text(path, content)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "LOCK_ACQUIRE":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"lock-acquire 要求路径字符串: {path!r}")
+                raise VMRuntimeError(f"lock-acquire 要求路径字符串: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                f = open(path, "a", encoding="utf-8")
-                fcntl.flock(f, fcntl.LOCK_EX)
+                handle = self.fs.lock_acquire(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
             else:
                 rid = self.next_reader
                 self.next_reader += 1
-                self.locks[rid] = f
+                self.locks[rid] = handle
                 self.stack.append(("ok", rid))
         elif code == "LOCK_RELEASE":
             rid = self.stack.pop()
             if not isinstance(rid, int):
-                raise VMRuntimeError(f"lock-release 要求句柄整数: {rid!r}")
-            f = self.locks.pop(rid, None)
-            if f is not None:
-                try:
-                    fcntl.flock(f, fcntl.LOCK_UN)
-                finally:
-                    f.close()
+                raise VMRuntimeError(f"lock-release 要求句柄整数: {rid!r}", "handle",
+                                     {"handle_id": rid, "found": VM.type_name(rid)})
+            handle = self.locks.pop(rid, None)
+            if handle is not None:
+                self.fs.lock_release(handle)
             self.stack.append(None)
         elif code == "WRITE_FILE_ATOMIC":
             content, path = self.stack.pop(), self.stack.pop()
             if not isinstance(path, str) or not isinstance(content, str):
-                raise VMRuntimeError(f"write-file-atomic 要求路径与内容两个字符串: {path!r}")
-            tmp = None
+                raise VMRuntimeError(f"write-file-atomic 要求路径与内容两个字符串: {path!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(path), VM.type_name(content)]})
             try:
-                directory = os.path.dirname(os.path.abspath(path)) or "."
-                mode = (os.stat(path).st_mode & 0o7777) if os.path.exists(path) else 0o664
-                fd, tmp = tempfile.mkstemp(dir=directory, prefix=".jig-", suffix=".tmp")
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(content)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.chmod(tmp, mode)
-                os.replace(tmp, path)
-                tmp = None
-                dfd = os.open(directory, os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError as e:
-                if tmp is not None and os.path.exists(tmp):
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
-                self.stack.append(("err", str(e)))
-            else:
+                self.fs.write_atomic(path, content)
                 self.stack.append(("ok", None))
+            except OSError as e:
+                self.stack.append(("err", str(e)))
         elif code == "LIST_DIR":
             path = self.stack.pop()
             try:
-                self.stack.append(("ok", sorted(os.listdir(path))))
+                self.stack.append(("ok", self.fs.list_dir(path)))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "LIST_DIR_REC":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"list-dir-recursive 要求字符串路径: {path!r}")
-            if not os.path.isdir(path):
-                self.stack.append(("err", f"不是目录: {path}"))
-            else:
-                out: list[str] = []
-                for root_dir, dirnames, filenames in os.walk(path, followlinks=False):
-                    rel = os.path.relpath(root_dir, path)
-                    for d in dirnames:
-                        p = d if rel == "." else os.path.join(rel, d)
-                        out.append(p.replace(os.sep, "/") + "/")
-                    for f in filenames:
-                        p = f if rel == "." else os.path.join(rel, f)
-                        out.append(p.replace(os.sep, "/"))
-                self.stack.append(("ok", sorted(out)))
+                raise VMRuntimeError(f"list-dir-recursive 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
+            try:
+                self.stack.append(("ok", self.fs.list_dir_rec(path)))
+            except OSError as e:
+                self.stack.append(("err", str(e)))
         elif code == "REMOVE_FILE":
             path = self.stack.pop()
             try:
-                os.remove(path)
+                self.fs.remove(path)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "APPEND_FILE":
             content, path = self.stack.pop(), self.stack.pop()
             try:
-                with open(path, "a", encoding="utf-8") as f:
-                    f.write(content)
+                self.fs.append_text(path, content)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "EXEC":
             argv = self.stack.pop()
             if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
-                raise VMRuntimeError("exec 要求字符串数组作为 argv")
+                raise VMRuntimeError(f"exec 要求字符串数组作为 argv: {argv!r}", "type",
+                                     {"expected": "array<string>", "found": VM.type_name(argv)})
             try:
                 p = subprocess.run(argv, capture_output=True, text=True,
                                    encoding="utf-8", errors="replace")
@@ -1635,7 +1796,8 @@ class VM:
         elif code == "GET_ENV":
             name = self.stack.pop()
             if not isinstance(name, str):
-                raise VMRuntimeError("get-env 要求字符串")
+                raise VMRuntimeError(f"get-env 要求字符串: {name!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(name)})
             val = self.env.get(name)
             if val is None:
                 val = os.environ.get(name)
@@ -1646,94 +1808,108 @@ class VM:
         elif code == "MKDIR":
             path = self.stack.pop()
             try:
-                os.mkdir(path)
+                self.fs.mkdir(path, False)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "MKDIR_P":
             path = self.stack.pop()
             try:
-                os.makedirs(path, exist_ok=True)
+                self.fs.mkdir(path, True)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "RMDIR":
             path = self.stack.pop()
             try:
-                os.rmdir(path)
+                self.fs.rmdir(path)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "COPY":
             dst, src = self.stack.pop(), self.stack.pop()
             try:
-                shutil.copyfile(src, dst)
+                self.fs.copy(src, dst)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "SYMLINK":
             link, target = self.stack.pop(), self.stack.pop()
             try:
-                os.symlink(target, link)
+                self.fs.symlink(target, link)
                 self.stack.append(("ok", None))
             except OSError as e:
                 self.stack.append(("err", str(e)))
         elif code == "FILE_MTIME":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"file-mtime 要求字符串路径: {path!r}")
+                raise VMRuntimeError(f"file-mtime 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                self.stack.append(("ok", float(os.stat(path).st_mtime)))
+                self.stack.append(("ok", float(self.fs.mtime(path))))
             except OSError as e:
                 self.stack.append(("err", f"{e.strerror or e}: {path}"))
         elif code == "FMT_FLOAT":
             d, x = self.stack.pop(), self.stack.pop()
-            if not isinstance(d, int) or isinstance(d, bool) or d < 0:
-                raise VMRuntimeError(f"fmt-float 的小数位数要求非负整数: {d!r}")
+            if not isinstance(d, int) or isinstance(d, bool):
+                raise VMRuntimeError(f"fmt-float 的小数位数要求非负整数: {d!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(d)})
+            if d < 0:
+                raise VMRuntimeError(f"fmt-float 的小数位数要求非负整数: {d!r}", "state",
+                                     {"constraint": "non-negative", "value": d})
             if isinstance(x, bool) or not isinstance(x, (int, float)):
-                raise VMRuntimeError(f"fmt-float 要求数值: {x!r}")
+                raise VMRuntimeError(f"fmt-float 要求数值: {x!r}", "type",
+                                     {"expected": "number", "found": VM.type_name(x)})
             self.stack.append(format(float(x), "." + str(d) + "f"))
         elif code == "READ_TEXT_LOSSY":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"read-text-lossy 要求字符串路径: {path!r}")
+                raise VMRuntimeError(f"read-text-lossy 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                with open(path, "rb") as f:
-                    data = f.read()
+                data = self.fs.read_text_lossy(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
             else:
-                self.stack.append(("ok", data.decode("utf-8", errors="ignore")))
+                self.stack.append(("ok", data))
         elif code == "SORT_STRINGS":
             xs = self.stack.pop()
             if not isinstance(xs, list):
-                raise VMRuntimeError(f"sort-strings 要求字符串数组: {xs!r}")
-            if not all(isinstance(x, str) for x in xs):
-                raise VMRuntimeError("sort-strings 要求字符串数组：元素必须是字符串")
+                raise VMRuntimeError(f"sort-strings 要求字符串数组: {xs!r}", "type",
+                                     {"expected": "array", "found": VM.type_name(xs)})
+            bad = next((x for x in xs if not isinstance(x, str)), None)
+            if bad is not None:
+                raise VMRuntimeError(f"sort-strings 要求字符串数组：元素必须是字符串: {bad!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(bad)})
             self.stack.append(sorted(xs))
         elif code == "JSON_DUMPS":
             v = self.stack.pop()
             try:
                 self.stack.append(json.dumps(value_to_json(v), ensure_ascii=False))
             except (ValueError, TypeError) as e:
-                raise VMRuntimeError(f"json-dumps 失败: {e}") from None
+                raise VMRuntimeError(f"json-dumps 失败: {e}", "encode",
+                                     {"format": "json", "stage": "encode"}) from None
         elif code == "JSON_DUMPS_INDENT":
             n, v = self.stack.pop(), self.stack.pop()
             if not isinstance(n, int) or isinstance(n, bool):
-                raise VMRuntimeError(f"json-dumps-indent 的缩进要求整数: {n!r}")
+                raise VMRuntimeError(f"json-dumps-indent 的缩进要求整数: {n!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(n)})
             try:
                 self.stack.append(json.dumps(value_to_json(v), ensure_ascii=False, indent=n))
             except (ValueError, TypeError) as e:
-                raise VMRuntimeError(f"json-dumps-indent 失败: {e}") from None
+                raise VMRuntimeError(f"json-dumps-indent 失败: {e}", "encode",
+                                     {"format": "json", "stage": "encode"}) from None
         elif code == "IS_FILE":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"is-file 要求字符串路径: {path!r}")
-            self.stack.append(os.path.isfile(path))
+                raise VMRuntimeError(f"is-file 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
+            self.stack.append(self.fs.is_file(path))
         elif code == "RE_FIND_POSITIONS":
             text, pattern = self.stack.pop(), self.stack.pop()
             if not isinstance(pattern, str) or not isinstance(text, str):
-                raise VMRuntimeError(f"re-find-positions 要求两个字符串: {pattern!r} {text!r}")
+                raise VMRuntimeError(f"re-find-positions 要求两个字符串: {pattern!r} {text!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(pattern), VM.type_name(text)]})
             try:
                 self.stack.append(("ok", [m.start() for m in re.finditer(pattern, text)]))
             except re.error as e:
@@ -1741,67 +1917,81 @@ class VM:
         elif code == "FILE_SIZE":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"file-size 要求字符串路径: {path!r}")
+                raise VMRuntimeError(f"file-size 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                self.stack.append(("ok", int(os.stat(path).st_size)))
+                self.stack.append(("ok", int(self.fs.size(path))))
             except OSError as e:
                 self.stack.append(("err", f"{e.strerror or e}: {path}"))
         elif code == "REALPATH":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"realpath 要求字符串路径: {path!r}")
-            self.stack.append(("ok", os.path.realpath(path)))
+                raise VMRuntimeError(f"realpath 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
+            self.stack.append(("ok", self.fs.realpath(path)))
         elif code == "EXISTS":
-            self.stack.append(os.path.exists(self.stack.pop()))
+            self.stack.append(self.fs.exists(self.stack.pop()))
         elif code == "IS_DIR":
-            self.stack.append(os.path.isdir(self.stack.pop()))
+            self.stack.append(self.fs.is_dir(self.stack.pop()))
         elif code == "FMT_FLOAT":
             d, x = self.stack.pop(), self.stack.pop()
-            if not isinstance(d, int) or isinstance(d, bool) or d < 0:
-                raise VMRuntimeError(f"fmt-float 的小数位数要求非负整数: {d!r}")
+            if not isinstance(d, int) or isinstance(d, bool):
+                raise VMRuntimeError(f"fmt-float 的小数位数要求非负整数: {d!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(d)})
+            if d < 0:
+                raise VMRuntimeError(f"fmt-float 的小数位数要求非负整数: {d!r}", "state",
+                                     {"constraint": "non-negative", "value": d})
             if isinstance(x, bool) or not isinstance(x, (int, float)):
-                raise VMRuntimeError(f"fmt-float 要求数值: {x!r}")
+                raise VMRuntimeError(f"fmt-float 要求数值: {x!r}", "type",
+                                     {"expected": "number", "found": VM.type_name(x)})
             self.stack.append(format(float(x), "." + str(d) + "f"))
         elif code == "READ_TEXT_LOSSY":
             path = self.stack.pop()
             if not isinstance(path, str):
-                raise VMRuntimeError(f"read-text-lossy 要求字符串路径: {path!r}")
+                raise VMRuntimeError(f"read-text-lossy 要求字符串路径: {path!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(path)})
             try:
-                with open(path, "rb") as f:
-                    data = f.read()
+                data = self.fs.read_text_lossy(path)
             except OSError as e:
                 self.stack.append(("err", str(e)))
             else:
-                self.stack.append(("ok", data.decode("utf-8", errors="ignore")))
+                self.stack.append(("ok", data))
         elif code == "SORT_STRINGS":
             xs = self.stack.pop()
             if not isinstance(xs, list):
-                raise VMRuntimeError(f"sort-strings 要求字符串数组: {xs!r}")
-            if not all(isinstance(x, str) for x in xs):
-                raise VMRuntimeError("sort-strings 要求字符串数组：元素必须是字符串")
+                raise VMRuntimeError(f"sort-strings 要求字符串数组: {xs!r}", "type",
+                                     {"expected": "array", "found": VM.type_name(xs)})
+            bad = next((x for x in xs if not isinstance(x, str)), None)
+            if bad is not None:
+                raise VMRuntimeError(f"sort-strings 要求字符串数组：元素必须是字符串: {bad!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(bad)})
             self.stack.append(sorted(xs))
         elif code == "JSON_DUMPS":
             v = self.stack.pop()
             try:
                 self.stack.append(json.dumps(value_to_json(v), ensure_ascii=False))
             except (ValueError, TypeError) as e:
-                raise VMRuntimeError(f"json-dumps 失败: {e}") from None
+                raise VMRuntimeError(f"json-dumps 失败: {e}", "encode",
+                                     {"format": "json", "stage": "encode"}) from None
         elif code == "JSON_DUMPS_INDENT":
             n, v = self.stack.pop(), self.stack.pop()
             if not isinstance(n, int) or isinstance(n, bool):
-                raise VMRuntimeError(f"json-dumps-indent 的缩进要求整数: {n!r}")
+                raise VMRuntimeError(f"json-dumps-indent 的缩进要求整数: {n!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(n)})
             try:
                 self.stack.append(json.dumps(value_to_json(v), ensure_ascii=False, indent=n))
             except (ValueError, TypeError) as e:
-                raise VMRuntimeError(f"json-dumps-indent 失败: {e}") from None
+                raise VMRuntimeError(f"json-dumps-indent 失败: {e}", "encode",
+                                     {"format": "json", "stage": "encode"}) from None
         elif code == "IS_FILE":
-            self.stack.append(os.path.isfile(self.stack.pop()))
+            self.stack.append(self.fs.is_file(self.stack.pop()))
         elif code == "CWD":
-            self.stack.append(os.getcwd())
+            self.stack.append(self.fs.cwd())
         elif code == "PATH_JOIN":
             parts = self.stack.pop()
             if not isinstance(parts, list):
-                raise VMRuntimeError("path-join 要求字符串数组")
+                raise VMRuntimeError(f"path-join 要求字符串数组: {parts!r}", "type",
+                                     {"expected": "array<string>", "found": VM.type_name(parts)})
             self.stack.append(os.path.join(*parts))
         elif code == "BASENAME":
             self.stack.append(os.path.basename(self.stack.pop()))
@@ -1815,14 +2005,17 @@ class VM:
             if arity == 2:
                 hm = self.stack.pop()
                 if not (isinstance(hm, tuple) and hm[0] == "map"):
-                    raise VMRuntimeError(f"http-get 第二参数要求字典: {hm!r}")
+                    raise VMRuntimeError(f"http-get 第二参数要求字典: {hm!r}", "type",
+                                         {"expected": "map", "found": VM.type_name(hm)})
                 for k, v in hm[1].items():
                     if not isinstance(k, str) or not isinstance(v, str):
-                        raise VMRuntimeError(f"http-get 请求头要求字符串键值: {k!r}={v!r}")
+                        raise VMRuntimeError(f"http-get 请求头要求字符串键值: {k!r}={v!r}", "type",
+                                             {"expected": "string", "found": [VM.type_name(k), VM.type_name(v)]})
                     headers[k] = v
             url = self.stack.pop()
             if not isinstance(url, str):
-                raise VMRuntimeError(f"http-get 要求字符串 URL: {url!r}")
+                raise VMRuntimeError(f"http-get 要求字符串 URL: {url!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(url)})
             # 默认 UA 先铺底，显式请求头覆盖（mw_album_fetch 这类要 iPhone UA + Referer）
             merged = {"User-Agent": "ai-lang/0.1"}
             merged.update(headers)
@@ -1836,7 +2029,8 @@ class VM:
         elif code == "JSON_PARSE":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"json-parse 要求字符串: {s!r}")
+                raise VMRuntimeError(f"json-parse 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             try:
                 self.stack.append(("ok", json_to_value(json.loads(s))))
             except json.JSONDecodeError as e:
@@ -1844,7 +2038,8 @@ class VM:
         elif code == "YAML_DOCS":
             text = self.stack.pop()
             if not isinstance(text, str):
-                raise VMRuntimeError("yaml-docs 要求字符串")
+                raise VMRuntimeError(f"yaml-docs 要求字符串: {text!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(text)})
             try:
                 docs = parse_yaml_documents(text)
             except ValueError as e:
@@ -1854,7 +2049,8 @@ class VM:
         elif code == "YAML_FRONTMATTER":
             text = self.stack.pop()
             if not isinstance(text, str):
-                raise VMRuntimeError("yaml-frontmatter 要求字符串")
+                raise VMRuntimeError(f"yaml-frontmatter 要求字符串: {text!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(text)})
             try:
                 fields, body = parse_yaml_frontmatter(text)
             except ValueError as e:
@@ -1876,7 +2072,8 @@ class VM:
         elif code == "RE_MATCH":
             text, pattern = self.stack.pop(), self.stack.pop()
             if not isinstance(pattern, str) or not isinstance(text, str):
-                raise VMRuntimeError(f"re-match 要求两个字符串: {pattern!r} {text!r}")
+                raise VMRuntimeError(f"re-match 要求两个字符串: {pattern!r} {text!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(pattern), VM.type_name(text)]})
             try:
                 m = re.search(pattern, text)
             except re.error as e:
@@ -1890,7 +2087,8 @@ class VM:
         elif code == "RE_FIND_ALL":
             text, pattern = self.stack.pop(), self.stack.pop()
             if not isinstance(pattern, str) or not isinstance(text, str):
-                raise VMRuntimeError(f"re-find-all 要求两个字符串: {pattern!r} {text!r}")
+                raise VMRuntimeError(f"re-find-all 要求两个字符串: {pattern!r} {text!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(pattern), VM.type_name(text)]})
             try:
                 out = [[g if g is not None else "" for g in (m.group(0), *m.groups())]
                        for m in re.finditer(pattern, text)]
@@ -1901,7 +2099,8 @@ class VM:
         elif code == "RE_REPLACE":
             text, repl, pattern = self.stack.pop(), self.stack.pop(), self.stack.pop()
             if not all(isinstance(x, str) for x in (pattern, repl, text)):
-                raise VMRuntimeError(f"re-replace 要求三个字符串: {pattern!r} {repl!r}")
+                raise VMRuntimeError(f"re-replace 要求三个字符串: {pattern!r} {repl!r} {text!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(pattern), VM.type_name(repl), VM.type_name(text)]})
             try:
                 self.stack.append(("ok", re.sub(pattern, repl, text)))
             except re.error as e:
@@ -1909,7 +2108,8 @@ class VM:
         elif code == "LD_FIELD":
             obj = self.stack.pop()
             if not (isinstance(obj, tuple) and obj[0] == "struct"):
-                raise VMRuntimeError(f"字段访问对象不是结构体: {obj}")
+                raise VMRuntimeError(f"字段访问对象不是结构体: {obj}", "type",
+                                     {"expected": "struct", "found": VM.type_name(obj)})
             self.stack.append(obj[2][op[1]])
         elif code == "PRINT":
             v = self.stack.pop()
@@ -1934,7 +2134,8 @@ class VM:
             libid = self.stack.pop()
             lib = self.shared["ffi_libs"].get(libid)
             if lib is None:
-                raise VMRuntimeError(f"ffi-sym 要求库句柄: {libid!r}")
+                raise VMRuntimeError(f"ffi-sym 要求库句柄: {libid!r}", "handle",
+                                     {"handle_id": libid, "found": VM.type_name(libid)})
             cmap = {"int": ctypes.c_int, "long": ctypes.c_long, "double": ctypes.c_double,
                     "str": ctypes.c_char_p, "ptr": ctypes.c_void_p, "void": None}
             try:
@@ -1953,7 +2154,8 @@ class VM:
             fid = self.stack.pop()
             f = self.shared["ffi_fns"].get(fid)
             if f is None:
-                raise VMRuntimeError(f"ffi-call 要求函数句柄: {fid!r}")
+                raise VMRuntimeError(f"ffi-call 要求函数句柄: {fid!r}", "handle",
+                                     {"handle_id": fid, "found": VM.type_name(fid)})
             ats = f.argtypes or []
             conv: list[Any] = []
             for i, a in enumerate(fargs):
@@ -1987,13 +2189,15 @@ class VM:
             bid = self.stack.pop()
             buf = self.shared["bufs"].get(bid)
             if buf is None:
-                raise VMRuntimeError(f"buf-len 要求缓冲区句柄: {bid!r}")
+                raise VMRuntimeError(f"buf-len 要求缓冲区句柄: {bid!r}", "handle",
+                                     {"handle_id": bid, "found": VM.type_name(bid)})
             self.stack.append(len(buf))
         elif code == "BUF_ADDR":
             bid = self.stack.pop()
             buf = self.shared["bufs"].get(bid)
             if buf is None:
-                raise VMRuntimeError(f"buf-addr 要求缓冲区句柄: {bid!r}")
+                raise VMRuntimeError(f"buf-addr 要求缓冲区句柄: {bid!r}", "handle",
+                                     {"handle_id": bid, "found": VM.type_name(bid)})
             self.stack.append(ctypes.addressof(buf))
         elif code == "BUF_WRITE":
             data = self.stack.pop()
@@ -2001,13 +2205,15 @@ class VM:
             bid = self.stack.pop()
             buf = self.shared["bufs"].get(bid)
             if buf is None:
-                raise VMRuntimeError(f"buf-write 要求缓冲区句柄: {bid!r}")
+                raise VMRuntimeError(f"buf-write 要求缓冲区句柄: {bid!r}", "handle",
+                                     {"handle_id": bid, "found": VM.type_name(bid)})
             if isinstance(data, str):
                 b = data.encode("utf-8")
             elif isinstance(data, tuple) and data[0] == "bytes":
                 b = data[1]
             else:
-                raise VMRuntimeError(f"buf-write 要求 string 或 bytes: {data!r}")
+                raise VMRuntimeError(f"buf-write 要求 string 或 bytes: {data!r}", "type",
+                                     {"expected": "string|bytes", "found": VM.type_name(data)})
             off = int(off)
             if off < 0 or off + len(b) > len(buf):
                 raise VMRuntimeError(f"buf-write 越界: off={off} len={len(b)} cap={len(buf)}")
@@ -2019,7 +2225,8 @@ class VM:
             bid = self.stack.pop()
             buf = self.shared["bufs"].get(bid)
             if buf is None:
-                raise VMRuntimeError(f"buf-read 要求缓冲区句柄: {bid!r}")
+                raise VMRuntimeError(f"buf-read 要求缓冲区句柄: {bid!r}", "handle",
+                                     {"handle_id": bid, "found": VM.type_name(bid)})
             off = int(off)
             n = int(n)
             if off < 0 or n < 0 or off + n > len(buf):
@@ -2031,7 +2238,8 @@ class VM:
             bid = self.stack.pop()
             buf = self.shared["bufs"].get(bid)
             if buf is None:
-                raise VMRuntimeError(f"buf-write-int 要求缓冲区句柄: {bid!r}")
+                raise VMRuntimeError(f"buf-write-int 要求缓冲区句柄: {bid!r}", "handle",
+                                     {"handle_id": bid, "found": VM.type_name(bid)})
             off = int(off)
             if off < 0 or off + 8 > len(buf):
                 raise VMRuntimeError(f"buf-write-int 越界: off={off} cap={len(buf)}")
@@ -2043,11 +2251,13 @@ class VM:
             bid = self.stack.pop()
             buf = self.shared["bufs"].get(bid)
             if buf is None:
-                raise VMRuntimeError(f"buf-read-int 要求缓冲区句柄: {bid!r}")
+                raise VMRuntimeError(f"buf-read-int 要求缓冲区句柄: {bid!r}", "handle",
+                                     {"handle_id": bid, "found": VM.type_name(bid)})
             off = int(off)
             n = int(n)
             if n not in (1, 2, 4, 8):
-                raise VMRuntimeError(f"buf-read-int 宽度只支持 1/2/4/8: {n}")
+                raise VMRuntimeError(f"buf-read-int 宽度只支持 1/2/4/8: {n}", "state",
+                                     {"constraint": "enum", "allowed": [1, 2, 4, 8], "got": n})
             if off < 0 or off + n > len(buf):
                 raise VMRuntimeError(f"buf-read-int 越界: off={off} n={n} cap={len(buf)}")
             self.stack.append(int.from_bytes(bytes(buf[off:off + n]), "little"))
@@ -2065,7 +2275,8 @@ class VM:
             hid = self.stack.pop()
             m = self.shared["mmaps"].get(hid)
             if m is None:
-                raise VMRuntimeError(f"mmap-len 要求 mmap 句柄: {hid!r}")
+                raise VMRuntimeError(f"mmap-len 要求 mmap 句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             self.stack.append(len(m))
         elif code == "MMAP_CLOSE":
             hid = self.stack.pop()
@@ -2082,7 +2293,8 @@ class VM:
             hid = self.stack.pop()
             m = self.shared["mmaps"].get(hid)
             if m is None:
-                raise VMRuntimeError(f"view-open 要求 mmap 句柄: {hid!r}")
+                raise VMRuntimeError(f"view-open 要求 mmap 句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             off, ln = int(off), int(ln)
             if off < 0 or ln < 0 or off + ln > len(m):
                 self.stack.append(("err", f"view-open 越界: off={off} len={ln} size={len(m)}"))
@@ -2094,7 +2306,8 @@ class VM:
             vid = self.stack.pop()
             v = self.shared["views"].get(vid)
             if v is None:
-                raise VMRuntimeError(f"view-len 要求 view 句柄: {vid!r}")
+                raise VMRuntimeError(f"view-len 要求 view 句柄: {vid!r}", "handle",
+                                     {"handle_id": vid, "found": VM.type_name(vid)})
             self.stack.append(v[2])
         elif code == "VIEW_SLICE":
             ln = self.stack.pop()
@@ -2102,7 +2315,8 @@ class VM:
             vid = self.stack.pop()
             v = self.shared["views"].get(vid)
             if v is None:
-                raise VMRuntimeError(f"view-slice 要求 view 句柄: {vid!r}")
+                raise VMRuntimeError(f"view-slice 要求 view 句柄: {vid!r}", "handle",
+                                     {"handle_id": vid, "found": VM.type_name(vid)})
             off, ln = int(off), int(ln)
             if off < 0 or ln < 0 or off + ln > v[2]:
                 raise VMRuntimeError(f"view-slice 越界: off={off} len={ln} size={v[2]}")
@@ -2114,7 +2328,8 @@ class VM:
             vid = self.stack.pop()
             v = self.shared["views"].get(vid)
             if v is None:
-                raise VMRuntimeError(f"view-at 要求 view 句柄: {vid!r}")
+                raise VMRuntimeError(f"view-at 要求 view 句柄: {vid!r}", "handle",
+                                     {"handle_id": vid, "found": VM.type_name(vid)})
             i = int(i)
             if i < 0 or i >= v[2]:
                 raise VMRuntimeError(f"view-at 越界: {i}（长度 {v[2]}）")
@@ -2123,7 +2338,8 @@ class VM:
             vid = self.stack.pop()
             v = self.shared["views"].get(vid)
             if v is None:
-                raise VMRuntimeError(f"view-bytes 要求 view 句柄: {vid!r}")
+                raise VMRuntimeError(f"view-bytes 要求 view 句柄: {vid!r}", "handle",
+                                     {"handle_id": vid, "found": VM.type_name(vid)})
             self.stack.append(("bytes", bytes(v[0][v[1]:v[1] + v[2]])))
         elif code == "SOCK_CONNECT":
             port = self.stack.pop()
@@ -2152,7 +2368,8 @@ class VM:
             hid = self.stack.pop()
             sk = self.shared["sockets"].get(hid)
             if sk is None:
-                raise VMRuntimeError(f"sock-accept 要求 socket 句柄: {hid!r}")
+                raise VMRuntimeError(f"sock-accept 要求 socket 句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             try:
                 conn, _addr = sk.accept()
                 nid = self._new_handle()
@@ -2165,10 +2382,12 @@ class VM:
             hid = self.stack.pop()
             sk = self.shared["sockets"].get(hid)
             if sk is None:
-                raise VMRuntimeError(f"sock-send 要求 socket 句柄: {hid!r}")
+                raise VMRuntimeError(f"sock-send 要求 socket 句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             b = data.encode("utf-8") if isinstance(data, str) else data
             if not isinstance(b, (bytes, bytearray)):
-                raise VMRuntimeError(f"sock-send 要求 string 或 bytes: {data!r}")
+                raise VMRuntimeError(f"sock-send 要求 string 或 bytes: {data!r}", "type",
+                                     {"expected": "string|bytes", "found": VM.type_name(data)})
             try:
                 sk.sendall(bytes(b))
                 self.stack.append(("ok", len(b)))
@@ -2179,7 +2398,8 @@ class VM:
             hid = self.stack.pop()
             sk = self.shared["sockets"].get(hid)
             if sk is None:
-                raise VMRuntimeError(f"sock-recv 要求 socket 句柄: {hid!r}")
+                raise VMRuntimeError(f"sock-recv 要求 socket 句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             try:
                 b = sk.recv(int(n))
                 self.stack.append(("ok", ("bytes", bytes(b))))
@@ -2199,7 +2419,8 @@ class VM:
             hid = self.stack.pop()
             sk = self.shared["sockets"].get(hid)
             if sk is None:
-                raise VMRuntimeError(f"sock-set-timeout 要求 socket 句柄: {hid!r}")
+                raise VMRuntimeError(f"sock-set-timeout 要求 socket 句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             sk.settimeout(int(ms) / 1000.0)
             self.stack.append(None)
         elif code == "CHAN_NEW":
@@ -2212,7 +2433,8 @@ class VM:
             hid = self.stack.pop()
             ch = self.shared["chans"].get(hid)
             if ch is None:
-                raise VMRuntimeError(f"chan-send 要求通道句柄: {hid!r}")
+                raise VMRuntimeError(f"chan-send 要求通道句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             try:
                 ch.send(v)
                 self.stack.append(("ok", None))
@@ -2222,7 +2444,8 @@ class VM:
             hid = self.stack.pop()
             ch = self.shared["chans"].get(hid)
             if ch is None:
-                raise VMRuntimeError(f"chan-recv 要求通道句柄: {hid!r}")
+                raise VMRuntimeError(f"chan-recv 要求通道句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             okv, v = ch.recv()
             self.stack.append(("ok", v) if okv else ("err", "通道已关闭且为空"))
         elif code == "CHAN_CLOSE":
@@ -2256,7 +2479,8 @@ class VM:
             hid = self.stack.pop()
             ent = self.shared["threads"].pop(hid, None)
             if ent is None:
-                raise VMRuntimeError(f"thread-join 要求线程句柄: {hid!r}")
+                raise VMRuntimeError(f"thread-join 要求线程句柄: {hid!r}", "handle",
+                                     {"handle_id": hid, "found": VM.type_name(hid)})
             t, box = ent
             t.join()
             self.output.extend(box.get("out", []))
@@ -2268,7 +2492,8 @@ class VM:
             hname = self.stack.pop()
             port = self.stack.pop()
             if not isinstance(hname, str):
-                raise VMRuntimeError(f"http-serve-once 要求 handler 函数名: {hname!r}")
+                raise VMRuntimeError(f"http-serve-once 要求 handler 函数名: {hname!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(hname)})
             try:
                 reqs = self._http_serve("127.0.0.1", port, hname, 1)
                 if reqs:
@@ -2282,9 +2507,11 @@ class VM:
             hname = self.stack.pop()
             port = self.stack.pop()
             if not isinstance(hname, str):
-                raise VMRuntimeError(f"http-serve 要求 handler 函数名: {hname!r}")
+                raise VMRuntimeError(f"http-serve 要求 handler 函数名: {hname!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(hname)})
             if not isinstance(maxn, int):
-                raise VMRuntimeError(f"http-serve 要求 max 为整数: {maxn!r}")
+                raise VMRuntimeError(f"http-serve 要求 max 为整数: {maxn!r}", "type",
+                                     {"expected": "int", "found": VM.type_name(maxn)})
             try:
                 reqs = self._http_serve("127.0.0.1", port, hname, maxn)
                 self.stack.append(("ok", len(reqs)))
@@ -2308,11 +2535,13 @@ class VM:
         elif code == "SORT":
             a = self.stack.pop()
             if not isinstance(a, list):
-                raise VMRuntimeError(f"sort 要求数组: {a!r}")
+                raise VMRuntimeError(f"sort 要求数组: {a!r}", "type",
+                                     {"expected": "array", "found": VM.type_name(a)})
             try:
                 a = sorted(a)
             except TypeError:
-                raise VMRuntimeError("sort 元素不可比较（需全为数字或全为字符串）")
+                raise VMRuntimeError("sort 元素不可比较（需全为数字或全为字符串）", "state",
+                                     {"constraint": "comparable-elements", "allowed": ["number", "string"]})
             self.stack.append(a)
         elif code == "ADD":
             b, a = self.stack.pop(), self.stack.pop()
@@ -2326,7 +2555,7 @@ class VM:
         elif code == "DIV":
             b, a = self.stack.pop(), self.stack.pop()
             if b == 0:
-                raise VMRuntimeError("除零")
+                raise VMRuntimeError("除零", "divzero")
             if isinstance(a, float) or isinstance(b, float):
                 self.stack.append(a / b)
             else:
@@ -2334,7 +2563,7 @@ class VM:
         elif code == "MOD":
             b, a = self.stack.pop(), self.stack.pop()
             if b == 0:
-                raise VMRuntimeError("取模除零")
+                raise VMRuntimeError("取模除零", "divzero")
             self.stack.append(a - b * int(a / b))
         elif code == "EQ":
             b, a = self.stack.pop(), self.stack.pop()
@@ -2343,7 +2572,8 @@ class VM:
             b, a = self.stack.pop(), self.stack.pop()
             if not isinstance(a, int) or not isinstance(b, int):
                 raise VMRuntimeError(
-                    f"{code.lower()} 要求 int 参数，得到: {a!r} 与 {b!r}")
+                    f"{code.lower()} 要求 int 参数，得到: {a!r} 与 {b!r}", "type",
+                    {"expected": "int", "found": [VM.type_name(a), VM.type_name(b)]})
             if code == "BAND":
                 self.stack.append(a & b)
             elif code == "BOR":
@@ -2352,16 +2582,19 @@ class VM:
                 self.stack.append(a ^ b)
             elif code == "SHL":
                 if b < 0:
-                    raise VMRuntimeError(f"shl 位移量不能为负: {b}")
+                    raise VMRuntimeError(f"shl 位移量不能为负: {b}", "state",
+                                         {"constraint": "non-negative", "shift": b})
                 self.stack.append(a << b)
             else:
                 if b < 0:
-                    raise VMRuntimeError(f"shr 位移量不能为负: {b}")
+                    raise VMRuntimeError(f"shr 位移量不能为负: {b}", "state",
+                                         {"constraint": "non-negative", "shift": b})
                 self.stack.append(a >> b)
         elif code == "NOT":
             v = self.stack.pop()
             if not isinstance(v, bool):
-                raise VMRuntimeError(f"not 要求 bool，得到: {v!r}")
+                raise VMRuntimeError(f"not 要求 bool，得到: {v!r}", "type",
+                                     {"expected": "bool", "found": VM.type_name(v)})
             self.stack.append(not v)
         elif code == "NE":
             b, a = self.stack.pop(), self.stack.pop()
@@ -2381,33 +2614,40 @@ class VM:
         elif code == "STRLEN":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"strlen 要求字符串: {s!r}")
+                raise VMRuntimeError(f"strlen 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             self.stack.append(len(s))
         elif code == "STR_AT":
             i, s = self.stack.pop(), self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"str-at 要求字符串: {s!r}")
+                raise VMRuntimeError(f"str-at 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             if not isinstance(i, int) or i < 0 or i >= len(s):
-                raise VMRuntimeError(f"str-at 索引越界: {i}")
+                raise VMRuntimeError(f"str-at 索引越界: {i}", "bounds",
+                                      {"index": i, "length": len(s)})
             self.stack.append(s[i])
         elif code == "SPLIT":
             sep, s = self.stack.pop(), self.stack.pop()
             if not isinstance(s, str) or not isinstance(sep, str):
-                raise VMRuntimeError(f"str-split 要求两个字符串: {s!r} {sep!r}")
+                raise VMRuntimeError(f"str-split 要求两个字符串: {s!r} {sep!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(s), VM.type_name(sep)]})
             self.stack.append(s.split(sep))
         elif code == "STR_CONTAINS":
             needle, hay = self.stack.pop(), self.stack.pop()
             if not isinstance(hay, str) or not isinstance(needle, str):
-                raise VMRuntimeError(f"str-contains 要求两个字符串: {hay!r} {needle!r}")
+                raise VMRuntimeError(f"str-contains 要求两个字符串: {hay!r} {needle!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(hay), VM.type_name(needle)]})
             self.stack.append(needle in hay)
         elif code == "LOG":
             msg, level = self.stack.pop(), self.stack.pop()
             if not isinstance(level, str):
-                raise VMRuntimeError(f"log 等级要求字符串: {level!r}")
+                raise VMRuntimeError(f"log 等级要求字符串: {level!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(level)})
             order = {"debug": 0, "info": 1, "warn": 2, "error": 3}
             lv = level.lower()
             if lv not in order:
-                raise VMRuntimeError(f"log 等级只能是 debug/info/warn/error: {level!r}")
+                raise VMRuntimeError(f"log 等级只能是 debug/info/warn/error: {level!r}", "state",
+                                     {"constraint": "enum", "allowed": ["debug", "info", "warn", "error"], "got": level})
             thr_name = (self.env.get("JIG_LOG") or os.environ.get("JIG_LOG") or "info").lower()
             thr = order.get(thr_name, 1)
             if order[lv] >= thr:
@@ -2416,11 +2656,13 @@ class VM:
         elif code == "ARG_PARSE":
             spec = self.stack.pop()
             if not (isinstance(spec, tuple) and len(spec) == 2 and spec[0] == "map"):
-                raise VMRuntimeError(f"arg-parse 要求字典作为选项表: {spec!r}")
+                raise VMRuntimeError(f"arg-parse 要求字典作为选项表: {spec!r}", "type",
+                                     {"expected": "map", "found": VM.type_name(spec)})
             table = spec[1]
             for k, v in table.items():
                 if not isinstance(k, str) or not isinstance(v, str):
-                    raise VMRuntimeError(f"arg-parse 选项表要求字符串键值: {k!r}={v!r}")
+                    raise VMRuntimeError(f"arg-parse 选项表要求字符串键值: {k!r}={v!r}", "type",
+                                         {"expected": "string", "found": [VM.type_name(k), VM.type_name(v)]})
             out: dict[str, Any] = {}
             pos: list[str] = []
             items = list(self.argv)
@@ -2480,27 +2722,32 @@ class VM:
         elif code == "STR_TRIM":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"str-trim 要求字符串: {s!r}")
+                raise VMRuntimeError(f"str-trim 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             self.stack.append(s.strip())
         elif code == "STR_LOWER":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"str-lower 要求字符串: {s!r}")
+                raise VMRuntimeError(f"str-lower 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             self.stack.append(s.lower())
         elif code == "STR_UPPER":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"str-upper 要求字符串: {s!r}")
+                raise VMRuntimeError(f"str-upper 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             self.stack.append(s.upper())
         elif code == "STARTS_WITH":
             prefix, hay = self.stack.pop(), self.stack.pop()
             if not isinstance(hay, str) or not isinstance(prefix, str):
-                raise VMRuntimeError(f"str-starts-with 要求两个字符串: {hay!r} {prefix!r}")
+                raise VMRuntimeError(f"str-starts-with 要求两个字符串: {hay!r} {prefix!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(hay), VM.type_name(prefix)]})
             self.stack.append(hay.startswith(prefix))
         elif code == "ENDS_WITH":
             suffix, hay = self.stack.pop(), self.stack.pop()
             if not isinstance(hay, str) or not isinstance(suffix, str):
-                raise VMRuntimeError(f"str-ends-with 要求两个字符串: {hay!r} {suffix!r}")
+                raise VMRuntimeError(f"str-ends-with 要求两个字符串: {hay!r} {suffix!r}", "type",
+                                     {"expected": "string", "found": [VM.type_name(hay), VM.type_name(suffix)]})
             self.stack.append(hay.endswith(suffix))
         elif code == "TO_STR":
             v = self.stack.pop()
@@ -2515,7 +2762,8 @@ class VM:
         elif code == "PARSE_INT":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"parse-int 要求字符串: {s!r}")
+                raise VMRuntimeError(f"parse-int 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             try:
                 self.stack.append(("ok", int(s)))
             except ValueError:
@@ -2523,7 +2771,8 @@ class VM:
         elif code == "PARSE_FLOAT":
             s = self.stack.pop()
             if not isinstance(s, str):
-                raise VMRuntimeError(f"parse-float 要求字符串: {s!r}")
+                raise VMRuntimeError(f"parse-float 要求字符串: {s!r}", "type",
+                                     {"expected": "string", "found": VM.type_name(s)})
             try:
                 self.stack.append(("ok", float(s)))
             except ValueError:
@@ -2537,24 +2786,29 @@ class VM:
             elif isinstance(v, float):
                 self.stack.append(int(v))
             else:
-                raise VMRuntimeError(f"to-int 要求数值: {v!r}")
+                raise VMRuntimeError(f"to-int 要求数值: {v!r}", "type",
+                                     {"expected": "number", "found": VM.type_name(v)})
         elif code == "TO_FLOAT":
             v = self.stack.pop()
             if not isinstance(v, (int, float)) or isinstance(v, bool):
-                raise VMRuntimeError(f"to-float 要求数值: {v!r}")
+                raise VMRuntimeError(f"to-float 要求数值: {v!r}", "type",
+                                     {"expected": "number", "found": VM.type_name(v)})
             self.stack.append(float(v))
         elif code == "BYTES_TO_STRING":
             v = self.stack.pop()
             if not (isinstance(v, tuple) and v[0] == "bytes"):
-                raise VMRuntimeError(f"bytes-to-string 要求 bytes，得到: {v!r}")
+                raise VMRuntimeError(f"bytes-to-string 要求 bytes，得到: {v!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(v)})
             try:
                 self.stack.append(v[1].decode("utf-8"))
             except UnicodeDecodeError:
-                raise VMRuntimeError("bytes-to-string 要求 UTF-8 文本，该字节串不是合法 UTF-8")
+                raise VMRuntimeError("bytes-to-string 要求 UTF-8 文本，该字节串不是合法 UTF-8", "encode",
+                                     {"format": "utf-8", "stage": "decode"})
         elif code == "TO_BYTES":
             v = self.stack.pop()
             if not (isinstance(v, tuple) and v[0] == "bytes"):
-                raise VMRuntimeError(f"to-bytes 要求 bytes，得到: {v!r}")
+                raise VMRuntimeError(f"to-bytes 要求 bytes，得到: {v!r}", "type",
+                                     {"expected": "bytes", "found": VM.type_name(v)})
             self.stack.append(v)
         elif code == "HALT":
             self.calls.clear()
@@ -2571,6 +2825,32 @@ class VM:
             self.stack = [result]
 
     @staticmethod
+    def type_name(v: Any) -> str:
+        """取运行时值的 Jig 类型标签，供 type 类错误的 detail 程序化解析。"""
+        if v is None:
+            return "unit"
+        if isinstance(v, bool):
+            return "bool"
+        if isinstance(v, int):
+            return "int"
+        if isinstance(v, float):
+            return "float"
+        if isinstance(v, str):
+            return "string"
+        if isinstance(v, list):
+            return "array"
+        if isinstance(v, tuple):
+            if v and v[0] in ("bytes", "map", "struct", "variant", "ok", "err", "fn"):
+                return {"bytes": "bytes", "map": "map", "struct": "struct",
+                        "variant": "variant", "ok": "result", "err": "result",
+                        "fn": "function"}[v[0]]
+            if v and v[0] in ("reader", "binreader", "socket", "thread", "chan",
+                              "ffi-lib", "ffi-fn", "buf", "mmap", "view", "lock"):
+                return "handle"
+            return v[0] if v else "tuple"
+        return "unknown"
+
+    @staticmethod
     def display(v: Any) -> str:
         if v is None:
             return "unit"
@@ -2580,6 +2860,11 @@ class VM:
             return "true" if v else "false"
         if isinstance(v, tuple) and v[0] == "struct":
             return f"{v[1]}{v[2]}"
+        if isinstance(v, tuple) and v[0] == "variant":
+            if not v[3]:
+                return f"{v[1]}.{v[2]}"
+            inner = ", ".join(VM.display(x) for x in v[3])
+            return f"{v[1]}.{v[2]}({inner})"
         if isinstance(v, tuple) and v[0] in ("ok", "err"):
             return f"{v[0]}({VM.display(v[1])})"
         if isinstance(v, tuple) and v[0] == "fn":
