@@ -6,6 +6,9 @@
     jig run <file.jig> [args...] 同上（显式写法）
     jig check <file.jig>          解析 + 类型检查，输出 facts JSON
     jig test <file.jig>           跑文件内全部 (test ...) 用例
+    jig build <file.jig> [-o img.jigimg]  编译导出代码镜像
+    jig run-image <img.jigimg> [args...]  载入镜像执行（跳过前端）
+    jig <img.jigimg> [args...]    按后缀识别为镜像，同上
     jig help                      显示本帮助
 """
 from __future__ import annotations
@@ -47,10 +50,19 @@ def main(argv: list[str]) -> int:
             return 2
         return run_entry.main(["--test", argv[1]])
 
+    if head == "build":
+        return run_entry.main(["build", *argv[1:]])
+
+    if head == "run-image":
+        if len(argv) < 2:
+            print("用法: jig run-image <镜像.jigimg> [参数 ...]", file=sys.stderr)
+            return 2
+        return run_entry.main(["--image", *argv[1:]])
+
     if head == "run":
         return run_entry.main(argv[1:])
 
-    # 裸文件路径：默认执行
+    # 裸文件路径：.jigimg 走镜像，否则默认编译执行
     return run_entry.main(argv)
 
 

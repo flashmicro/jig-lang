@@ -521,3 +521,26 @@ literal       ::= int | "-" int | "true" | "false" | "unit"
 - 触发：push / PR 到 `main`；环境 ubuntu-latest + Python 3.12，无 `pip install`。
 - 三步：全模块导入；`lib/` 与 `tests/` 经 `cli.py` 静态 0 诊断；`tests/` 经 `run.py --test` 全绿。任一非零退出码即失败。
 - 运行时错误归类/码表仍以 facts 目录与 §24/§25 约定为准；致命运行时错误不进入 result 的 `err` 侧，故不在套件中断言抛错分支。
+
+## 27. v0.55：代码镜像（prog 快照）
+
+把 codegen 产出的纯数据 `prog` 固化成 JSON 镜像文件，运行时跳过 parse / check / codegen 直接载入建 VM 执行。对应 SBCL core image 的"代码快照"一档；**仅固化已编译代码与纯数据表，不含活对象堆转储**。
+
+### 27.1 镜像结构（`jig/image`，schema version 1）
+
+- `schema` / `version`：加载时校验，不符或缺 `functions` 抛 `LoadError`（退出码 2）。
+- `entry` / `functions` / `structs` / `enums` / `exports`：还原后的 prog 主体。
+- `meta.source`：来源文件名；不写易变时间戳，保证同一源码两次构建的镜像可复现。
+
+### 27.2 命令
+
+- `jig build <源.jig> [-o 镜像.jigimg]`：load → check（有诊断不生成镜像，退出 1）→ codegen → 落盘；默认输出同目录 `<名>.jigimg`。
+- `jig run-image <镜像.jigimg> [args...]`，或 `jig <镜像.jigimg>` 按 `.jigimg` 后缀识别；载入后跳过前端直接 `VM(prog).run()`。
+- 底层入口：`run.py build` / `run.py --image`；镜像模块 `src/image.py`（`dump_image` / `load_image`）。
+
+### 27.3 边界与定位
+
+- **不固化活资源**：文件句柄、线程、通道、锁、FFI 句柄、缓冲、数据库连接等绑定 Python 进程的运行中途状态不可跨进程转储，加载时由 VM 重建为空。
+- **不是原生单文件**：受"放弃 native/C 后端"约束，镜像加载后仍由 Python VM 解释字节码，不生成机器码。
+- **性能定位**：镜像只省前端 parse/check/codegen 一段；实测进程级仅省约 1%~5%，Python 解释器启动、模块导入、VM 解释执行三笔固定成本都省不掉。价值在编译产物固化/分发、批量省重复前端编译、锁定编译结果，而非启动提速。
+

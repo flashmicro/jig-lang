@@ -1,5 +1,28 @@
 # Jig 变更记录
 
+## v0.55：代码镜像（prog 快照）
+
+把 codegen 产出的纯数据 `prog` 固化成 JSON 镜像，运行时跳过 parse/check/codegen 直接载入执行。
+
+### 新增
+- `src/image.py`：`jig/image` schema v1 打包/落盘/还原，加载时校验 schema/版本/缺字段，坏镜像抛 `LoadError`。
+- `run.py` 两个入口：
+  - `build <源.jig> [-o 镜像.jigimg]`：有诊断不生成镜像；默认输出同目录 `<名>.jigimg`。
+  - `--image <镜像.jigimg>` / 按 `.jigimg` 后缀识别：载入后直接建 VM 执行。
+- `jig` 包装器加 `build` / `run-image` 子命令，裸 `.jigimg` 按后缀走镜像。
+- `tests/test_image.py`：镜像字段往返一致、可执行、四类坏镜像校验；CI 增一步执行。
+
+### 改动文件
+- 新增 `src/image.py`、`tests/test_image.py`
+- `src/run.py`、`jig`、`.github/workflows/ci.yml`、`README.md`、`design-v0.1.md`
+
+### 边界
+- 仅固化已编译代码与纯数据表；句柄/线程/通道/锁/FFI/缓冲/连接等活资源不转储，加载重建为空；不做原生单文件。
+- 进程级仅省前端编译约 1%~5%；解释器启动、模块导入、VM 解释执行三笔固定成本省不掉。
+
+### 校验
+- 全模块导入通过；七库 + 8 个 `.jig` 用例 cli 0 诊断、`--test` failed=0；镜像脚本 12 条断言全绿；build→run-image 往返结果与直接运行一致。
+
 ## v0.54：短命令包装器 `jig`
 
 仓库根新增可执行包装器，把 `python3 src/run.py` / `src/cli.py` 收成短命令；软链进 PATH 后可任意目录调用。

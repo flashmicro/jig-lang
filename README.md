@@ -7,10 +7,10 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| `src/` | 编译器全链路：解析 → 签名检查 → facts dump → 字节码生成 → VM 解释器 → 多文件链接 → CLI / 执行入口；含可注入 FS 后端（宿主 / 内存测试隔离） |
+| `src/` | 编译器全链路：解析 → 签名检查 → facts dump → 字节码生成 → VM 解释器 → 多文件链接 → CLI / 执行入口 → 代码镜像序列化；含可注入 FS 后端（宿主 / 内存测试隔离） |
 | `lib/` | 通用标准库：`math` / `string` / `array` / `map` / `fmt` / `json` / `float-math` |
 | `jig` | 短命令包装器：分发到 `src/run.py` / `src/cli.py`，可软链进 PATH |
-| `tests/` | 测试套件：`(test ...)` 用例，`run.py --test` 逐条独立 VM 运行 |
+| `tests/` | 测试套件：`(test ...)` 用例 + 镜像往返 Python 回归，`run.py --test` 逐条独立 VM 运行 |
 | `.github/workflows/` | CI：导入检查、静态 0 诊断、测试套件全绿 |
 | `design-v0.1.md` | 设计草案 |
 
@@ -27,6 +27,8 @@ ln -s "$(pwd)/jig" ~/.local/bin/jig
 jig <源文件.jig> [参数 ...]   # 编译并执行 main
 jig check <源文件.jig>        # 解析 + 签名检查，输出 facts JSON
 jig test <源文件.jig>         # 跑文件内全部 (test ...) 用例
+jig build <源文件.jig> [-o img.jigimg]  # 编译导出代码镜像
+jig run-image <img.jigimg> [参数 ...]   # 载入镜像执行（跳过前端）
 jig help                      # 查看帮助
 ```
 
@@ -36,6 +38,8 @@ jig help                      # 查看帮助
 python3 src/cli.py <源文件.jig>          # 解析 + 签名检查，输出 facts JSON
 python3 src/run.py <源文件.jig> [参数]  # 编译并执行 main
 python3 src/run.py --test <源文件.jig>  # 跑文件内全部 (test ...) 用例
+python3 src/run.py build <源.jig> [-o 镜像.jigimg]   # 编译导出镜像
+python3 src/run.py [--image] <镜像.jigimg> [参数]    # 载入镜像执行
 ```
 
 最小示例：
@@ -80,7 +84,14 @@ python3 src/run.py --test <源文件.jig>  # 跑文件内全部 (test ...) 用�
 - **测试块**：顶层 `(test <name> (begin (assert-eq a b) ...))`；断言原语 `assert-eq` 比较两值，不等即抛结构化运行时错误。用例存于 `tests/`，`run.py --test <文件>` 逐条执行并输出 `jig/test-results`（`total` / `failed` / 每条 `asserts`）。
 - **隔离与可复现**：每条用例在独立 VM 中运行——固定随机种子、独立步数与调用帧、注入内存文件系统 `MemFS`；用例互不污染、不读写宿主磁盘，同一输入两次结果一致。
 - **确定性注入**：VM 构造支持 `clock`（虚拟时钟，注入后 `sleep-ms` 只推进时钟不真实睡眠）、`seed`（随机种子）、`fs`（`HostFS` 真实磁盘 / `MemFS` 内存后端）；`--test` 路径默认固定种子 + `MemFS`。
-- **CI**：`.github/workflows/ci.yml` 在官方 Python 3.12 环境依次跑全模块导入、`lib/` 与 `tests/` 静态 0 诊断、测试套件全绿；项目无第三方依赖。
+- **CI**：`.github/workflows/ci.yml` 在官方 Python 3.12 环境依次跑全模块导入、`lib/` 与 `tests/` 静态 0 诊断、测试套件全绿、镜像往返回归；项目无第三方依赖。
+
+## 代码镜像
+
+`jig build` 把已编译的 `prog` 固化成 `.jigimg` JSON，`jig run-image` 载入后跳过 parse/check/codegen 直接执行。
+
+- **只固化代码与纯数据表**：句柄、线程、通道、锁、FFI、缓冲、连接等活资源不转储，加载时重建为空；不做原生单文件（受放弃 native/C 后端约束）。
+- **性能定位**：仅省前端编译一段，进程级约 1%~5%；解释器启动、模块导入、VM 解释执行省不掉。价值在编译产物固化/分发、批量省重复编译、锁定编译结果，而非启动提速。详见 `design-v0.1.md` §27。
 
 ## 标准库
 
