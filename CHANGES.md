@@ -1,5 +1,24 @@
 # Jig 变更记录
 
+## v0.54：短命令包装器 `jig`
+
+仓库根新增可执行包装器，把 `python3 src/run.py` / `src/cli.py` 收成短命令；软链进 PATH 后可任意目录调用。
+
+### 新增
+- `jig` 脚本（shebang `python3`，按 `realpath` 定位 `src/`，兼容软链）：
+  - `jig <file> [args...]` / `jig run <file> [args...]`：编译执行 main
+  - `jig check <file>`：facts 静态检查
+  - `jig test <file>`：跑测试套件
+  - `jig help`：帮助；退出码透传底层入口。
+- README 快速上手补包装器用法与软链安装说明。
+
+### 改动文件
+- README.md（目录表、快速上手）
+- 新增 `jig`
+
+### 校验
+- 全模块导入通过；七库 + 41 条用例 cli 0 诊断、`--test` failed=0；跨目录 check/test/执行与错误退出码 1 均验证。
+
 ## v0.53：测试套件与最小 CI
 
 把已有测试机制落成可执行用例资产，并加一条无第三方依赖的 CI。

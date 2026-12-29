@@ -9,6 +9,7 @@
 | --- | --- |
 | `src/` | 编译器全链路：解析 → 签名检查 → facts dump → 字节码生成 → VM 解释器 → 多文件链接 → CLI / 执行入口；含可注入 FS 后端（宿主 / 内存测试隔离） |
 | `lib/` | 通用标准库：`math` / `string` / `array` / `map` / `fmt` / `json` / `float-math` |
+| `jig` | 短命令包装器：分发到 `src/run.py` / `src/cli.py`，可软链进 PATH |
 | `tests/` | 测试套件：`(test ...)` 用例，`run.py --test` 逐条独立 VM 运行 |
 | `.github/workflows/` | CI：导入检查、静态 0 诊断、测试套件全绿 |
 | `design-v0.1.md` | 设计草案 |
@@ -17,15 +18,24 @@
 
 环境：Python 3（无第三方依赖）。
 
+仓库根带 `jig` 包装器，短命令等价于底层入口：
+
 ```bash
-# 解析 + 签名检查，输出 facts JSON
-python3 src/cli.py <源文件.jig>
+# 安装为全局命令（软链到 PATH 目录；仅需一次）
+ln -s "$(pwd)/jig" ~/.local/bin/jig
 
-# 编译并执行 main（可传参数）
-python3 src/run.py <源文件.jig> [参数 ...]
+jig <源文件.jig> [参数 ...]   # 编译并执行 main
+jig check <源文件.jig>        # 解析 + 签名检查，输出 facts JSON
+jig test <源文件.jig>         # 跑文件内全部 (test ...) 用例
+jig help                      # 查看帮助
+```
 
-# 跑文件内全部 (test ...) 用例，逐条隔离并输出结构化结果
-python3 src/run.py --test <源文件.jig>
+不装包装器也可直接用底层入口：
+
+```bash
+python3 src/cli.py <源文件.jig>          # 解析 + 签名检查，输出 facts JSON
+python3 src/run.py <源文件.jig> [参数]  # 编译并执行 main
+python3 src/run.py --test <源文件.jig>  # 跑文件内全部 (test ...) 用例
 ```
 
 最小示例：

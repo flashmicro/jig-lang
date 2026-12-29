@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Jig 短命令包装器。
+
+用法：
+    jig <file.jig> [args...]      编译并执行 main
+    jig run <file.jig> [args...] 同上（显式写法）
+    jig check <file.jig>          解析 + 类型检查，输出 facts JSON
+    jig test <file.jig>           跑文件内全部 (test ...) 用例
+    jig help                      显示本帮助
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+SRC = os.path.join(ROOT, "src")
+sys.path.insert(0, SRC)
+
+import run as run_entry  # noqa: E402
+import cli as cli_entry  # noqa: E402
+
+
+def usage() -> int:
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return usage()
+
+    head = argv[0]
+    if head in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+
+    if head == "check":
+        if len(argv) != 2:
+            print("用法: jig check <源文件>", file=sys.stderr)
+            return 2
+        return cli_entry.main(["cli.py", argv[1]])
+
+    if head == "test":
+        if len(argv) != 2:
+            print("用法: jig test <源文件>", file=sys.stderr)
+            return 2
+        return run_entry.main(["--test", argv[1]])
+
+    if head == "run":
+        return run_entry.main(argv[1:])
+
+    # 裸文件路径：默认执行
+    return run_entry.main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
