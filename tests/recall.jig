@@ -265,3 +265,31 @@
     (let hit (index hits 0))
     (assert-eq (. field hit) "## 背景")
     (assert-eq (str-contains (. snippet hit) "灰度发布") true)))
+
+;; t6：模板布局对照——history/verify 只写在正文小节，frontmatter 不提供结构化段。
+;; 结构化原语应读到空数组（行级解析只认 frontmatter 数组）；quote 仍按正文小节关键词命中。
+(fn doc-t6 () -> string
+  (join "\n" (array
+    "---"
+    "id: t6"
+    "title: 模板布局对照"
+    "---"
+    "## history 变更记录"
+    "调整打包方案对齐依赖闭合"
+    "## verify 验收"
+    "依赖闭合 pass")))
+
+(test quote-body-layout-no-frontmatter-sections
+  (begin
+    (let w (write-file "tasks/t6.md" (doc-t6)))
+    (let h (recall-history "tasks/t6.md"))
+    (assert-eq (is-ok h) true)
+    (assert-eq (arr-len (unwrap h)) 0)
+    (let v (recall-verify "tasks/t6.md"))
+    (assert-eq (is-ok v) true)
+    (assert-eq (arr-len (unwrap v)) 0)
+    (let q (recall-quote "tasks" (array "打包")))
+    (assert-eq (is-ok q) true)
+    (let hits (unwrap q))
+    (assert-eq (arr-len hits) 1)
+    (assert-eq (str-contains (. snippet (index hits 0)) "打包方案") true)))
