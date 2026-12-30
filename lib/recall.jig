@@ -1,14 +1,23 @@
-;; lib/recall.jig 主库上下文检索原语（P1：纯字段解析，只读不写库）
+;; lib/recall.jig 主库上下文检索原语（只读不写库）
 ;;
-;; 对应 knowledge/query-playbook.md 的三类纯字段检索：
-;;   recall-ask      查单任务当前进展与落地文件
-;;   recall-history  取某任务全部变更记录（时间线，按档案顺序）
-;;   recall-verify   取某任务验收核对表
+;; 对应 knowledge/query-playbook.md 的追问动作，分两期：
+;;   P1 纯字段检索（单档案直读 frontmatter）：
+;;     recall-ask      查单任务当前进展与落地文件
+;;     recall-history  取某任务全部变更记录（时间线，按档案顺序）
+;;     recall-verify   取某任务验收核对表
+;;   P2 结构化字段扩展 + 跨档案关键词检索：
+;;     recall-inspect       决策链（决策原文 + 备选关联）
+;;     recall-experiments   失败/实验记录（以前试过吗）
+;;     recall-preference    偏好条目（主题 + 说明 + 绑定案例）
+;;     recall-supersede     本档案取代边
+;;     recall-quote         跨档案关键词原话召回，按命中强度降序
+;;     recall-restore-check 跨档案查谁取代了旧条目
+;;     recall-supersede-chain 取代关系链（双向，visited 环路保护）
 ;;
 ;; 设计约束（对齐现有语言）：
 ;;   - 失败走 result：ok v / err e；err 载荷为结构化错误码，不抛异常冒泡。
 ;;   - 检索不命中 ≠ 错误：档案缺某段返回 ok 空数组/空串，区别于读取/解析失败。
-;;   - 只解析 frontmatter 已结构化字段；正文小节切分、关键词匹配留给 P2。
+;;   - 只解析 frontmatter 已结构化字段；正文小节切分、语义/RAG 检索留待后续。
 ;;   - 零第三方依赖；仅用内置文件/YAML/map/array 原语 + json.jig 的类型判定。
 
 (needs fs-read)
@@ -39,6 +48,40 @@
   (updated: string)
   (next: string)
   (files: any))
+
+;; 决策链（对应动作 inspect：决策原文 + 备选关联）
+(struct DecisionRow
+  (decision: string)
+  (reason: string)
+  (alternatives: string))
+
+;; 失败/实验记录（对应动作 experiments：以前试过吗）
+(struct FailureNote
+  (method: string)
+  (reason: string)
+  (file: string))
+
+;; 偏好条目（对应动作 preference：主题 + 说明 + 绑定案例）
+(struct PreferenceRow
+  (topic: string)
+  (note: string)
+  (case: string))
+
+;; 取代边（对应动作 supersede / restore-check）：current 条目取代了 supersedes，
+;; 又被 superseded_by 取代；reason 记放弃/取代原因。
+(struct SupersedeEdge
+  (id: string)
+  (supersedes: string)
+  (superseded_by: string)
+  (reason: string))
+
+;; 原话命中（对应动作 quote：出处文件/字段/片段/命中强度 score）
+(struct QuoteHit
+  (id: string)
+  (path: string)
+  (field: string)
+  (snippet: string)
+  (score: int))
 
 ;; ---- 内部辅助 ----
 
@@ -80,6 +123,39 @@
     (field-str row "result")
     (field-str row "evidence")
     (if (eq status "") "pending" status)))
+
+;; 把一行映射解析成 DecisionRow（inspect）。
+(fn decision-of (row: any) -> DecisionRow
+  (DecisionRow
+    (field-str row "decision")
+    (field-str row "reason")
+    (field-str row "alternatives")))
+
+;; 把一行映射解析成 FailureNote（experiments）。
+(fn failure-of (row: any) -> FailureNote
+  (FailureNote
+    (field-str row "method")
+    (field-str row "reason")
+    (field-str row "file")))
+
+;; 把一行映射解析成 PreferenceRow（preference）。
+(fn preference-of (row: any) -> PreferenceRow
+  (PreferenceRow
+    (field-str row "topic")
+    (field-str row "note")
+    (field-str row "case")))
+
+;; 把一行映射解析成 SupersedeEdge（取代边）。
+(fn edge-of (row: any) -> SupersedeEdge
+  (SupersedeEdge
+    (field-str row "id")
+    (field-str row "supersedes")
+    (field-str row "superseded_by")
+    (field-str row "supersede_reason")))
+
+;; 空取代边（检索不到时的 ok 兜底，调用侧以空 id 判别“无命中”）。
+(fn empty-edge () -> SupersedeEdge
+  (SupersedeEdge "" "" "" ""))
 
 ;; 读档案全文并解析 frontmatter；返回 fields map。
 ;; 读取失败 → err R_READ_FAIL；解析失败 → err R_PARSE_FAIL。
@@ -153,3 +229,291 @@
             (let i (+ i 1))))
         (ok out))
       (err (unwrap-err f)))))
+
+;; ---- P2 检索辅助 ----
+
+;; 关键词在文本中的命中个数（OR：逐个包含命中即计数；kws 为字符串数组）。
+(fn text-hit (text: string) (kws: any) -> int
+  (let hits (array))
+  (let i 0)
+  (let n (arr-len kws))
+  (while (lt i n)
+    (begin
+      (if (str-contains text (index kws i))
+        (let w (push hits (index kws i)))
+        unit)
+      (let i (+ i 1))))
+  (arr-len hits))
+
+;; 是否为档案文件（.jig / .md；目录项以 / 结尾已另行排除）。
+(fn is-archive (name: string) -> bool
+  (if (str-ends-with name ".jig") true (str-ends-with name ".md")))
+
+;; 把若干数组拍平成一维（跨档案逐文件收集 hit 后用）。
+(fn flatten (groups: any) -> any
+  (let out (array))
+  (let g 0)
+  (let gn (arr-len groups))
+  (while (lt g gn)
+    (begin
+      (let group (index groups g))
+      (let j 0)
+      (let jn (arr-len group))
+      (while (lt j jn)
+        (begin
+          (let w (push out (index group j)))
+          (let j (+ j 1))))
+      (let g (+ g 1))))
+  out)
+
+;; QuoteHit 字段窄化辅助（排序比较用；空数组推断为 any，经形参回到具体类型）。
+(fn hit-score (h: QuoteHit) -> int (. score h))
+(fn hit-id (h: QuoteHit) -> string (. id h))
+
+;; 按 score 降序的稳定插入排序（同分会保留原相对顺序）。
+(fn sort-hits-desc (xs: any) -> any
+  (let n (arr-len xs))
+  (let out (array))
+  (let i 0)
+  (while (lt i n)
+    (begin
+      (let v (index xs i))
+      (let w (push out v))
+      (let j (to-int (- (arr-len out) 1)))
+      (while (lt 0 j)
+        (begin
+          (let k (to-int (- j 1)))
+          (let prev (index out k))
+          (if (lt (hit-score prev) (hit-score v))
+            (begin
+              (arr-set out j prev)
+              (arr-set out k v))
+            unit)
+          (let j (if (lt (hit-score prev) (hit-score v)) k 0))))
+      (let i (+ i 1))))
+  out)
+
+;; SupersedeEdge 字段窄化辅助（链遍历比较用）。
+(fn edge-id (e: SupersedeEdge) -> string (. id e))
+(fn edge-supersedes (e: SupersedeEdge) -> string (. supersedes e))
+(fn edge-superseded-by (e: SupersedeEdge) -> string (. superseded_by e))
+
+;; ---- P2 单档案原语 ----
+
+;; inspect：取决策链（决策原文 + 备选关联）。缺 decision 段返回 ok 空 DecisionRow。
+(fn recall-inspect (path: string) -> (result DecisionRow string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (begin
+        (let fields (unwrap f))
+        (if (map-has fields "decision")
+          (ok (decision-of (map-get fields "decision")))
+          (ok (DecisionRow "" "" ""))))
+      (err (unwrap-err f)))))
+
+;; experiments：取失败/实验记录列表。缺 failures 段返回 ok 空数组。
+(fn recall-experiments (path: string) -> (result (array FailureNote) string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (begin
+        (let fields (unwrap f))
+        (let rows (field-rows fields "failures"))
+        (let out (array))
+        (let i 0)
+        (let n (arr-len rows))
+        (while (lt i n)
+          (begin
+            (let w (push out (failure-of (index rows i))))
+            (let i (+ i 1))))
+        (ok out))
+      (err (unwrap-err f)))))
+
+;; preference：取偏好条目列表。缺 preferences 段返回 ok 空数组。
+(fn recall-preference (path: string) -> (result (array PreferenceRow) string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (begin
+        (let fields (unwrap f))
+        (let rows (field-rows fields "preferences"))
+        (let out (array))
+        (let i 0)
+        (let n (arr-len rows))
+        (while (lt i n)
+          (begin
+            (let w (push out (preference-of (index rows i))))
+            (let i (+ i 1))))
+        (ok out))
+      (err (unwrap-err f)))))
+
+;; supersede：取本档案的取代边。缺 id 等字段返回空串兜底的边。
+(fn recall-supersede (path: string) -> (result SupersedeEdge string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (ok (edge-of (unwrap f)))
+      (err (unwrap-err f)))))
+
+;; ---- P2 跨档案原语 ----
+
+;; 列出目录下的档案文件名（相对路径，排除目录项与非 .jig/.md）。
+(fn archive-names (dir: string) -> (result (array string) string)
+  (begin
+    (let d (list-dir-recursive dir))
+    (if (is-ok d)
+      (begin
+        (let names (unwrap d))
+        (let out (array))
+        (let i 0)
+        (let n (arr-len names))
+        (while (lt i n)
+          (begin
+            (let name (index names i))
+            (if (and (not (str-ends-with name "/")) (is-archive name))
+              (let w (push out name))
+              unit)
+            (let i (+ i 1))))
+        (ok out))
+      (err "R_READ_FAIL"))))
+
+;; 单档案 fields 中所有标量字段对关键词的命中；逐字段产出 QuoteHit。
+(fn hits-of-file (path: string) (fields: any) (kws: any) -> any
+  (let keys (map-keys fields))
+  (let out (array))
+  (let i 0)
+  (let n (arr-len keys))
+  (while (lt i n)
+    (begin
+      (let key (index keys i))
+      (let v (map-get fields key))
+      (if (eq (json-kind v) "str")
+        (begin
+          (let text (to-string v))
+          (let score (text-hit text kws))
+          (if (lt 0 score)
+            (let w (push out (QuoteHit (field-str fields "id") path key text score)))
+            unit))
+        unit)
+      (let i (+ i 1))))
+  out)
+
+;; 扫描目录收集全部取代边（空 id 的档案也保留，便于链遍历兜底）。
+(fn collect-edges (dir: string) -> (result (array SupersedeEdge) string)
+  (begin
+    (let names (archive-names dir))
+    (if (is-ok names)
+      (begin
+        (let files (unwrap names))
+        (let out (array))
+        (let i 0)
+        (let n (arr-len files))
+        (while (lt i n)
+          (begin
+            (let full (path-join (array dir (index files i))))
+            (let f (load-fields full))
+            (if (is-ok f)
+              (let w (push out (edge-of (unwrap f))))
+              unit)
+            (let i (+ i 1))))
+        (ok out))
+      (err (unwrap-err names)))))
+
+;; quote：跨档案关键词原话召回。
+;; 扫 dir 下档案，对 frontmatter 标量字段做 OR 包含匹配；返回命中字段片段，
+;; 按命中关键词数 score 降序。目录读失败 → err；无命中返回 ok 空数组。
+(fn recall-quote (dir: string) (kws: any) -> (result (array QuoteHit) string)
+  (begin
+    (let names (archive-names dir))
+    (if (is-ok names)
+      (begin
+        (let files (unwrap names))
+        (let groups (array))
+        (let i 0)
+        (let n (arr-len files))
+        (while (lt i n)
+          (begin
+            (let name (index files i))
+            (let f (load-fields (path-join (array dir name))))
+            (if (is-ok f)
+              (let w (push groups (hits-of-file name (unwrap f) kws)))
+              unit)
+            (let i (+ i 1))))
+        (ok (sort-hits-desc (flatten groups))))
+      (err (unwrap-err names)))))
+
+;; restore-check：跨档案查哪条档案取代了 old-id（supersedes == old-id）。
+;; 找到返回该新条目边；找不到返回 ok 空边（空 id 即无命中）。
+(fn recall-restore-check (dir: string) (old-id: string) -> (result SupersedeEdge string)
+  (begin
+    (let edges (collect-edges dir))
+    (if (is-ok edges)
+      (begin
+        (let es (unwrap edges))
+        (let hits (array))
+        (let i 0)
+        (let n (arr-len es))
+        (while (lt i n)
+          (begin
+            (let e (index es i))
+            (if (eq (edge-supersedes e) old-id)
+              (let w (push hits e))
+              unit)
+            (let i (+ i 1))))
+        (if (lt 0 (arr-len hits))
+          (ok (index hits 0))
+          (ok (empty-edge))))
+      (err (unwrap-err edges)))))
+
+;; 从 edges 中沿取代边双向遍历：supersedes 指向旧、superseded_by 指向新；
+;; visited 按 id 去重，防止档案互指死循环。返回含起点在内的边数组。
+(fn chain-from (edges: any) (start: string) -> any
+  (let visited (array))
+  (let result (array))
+  (let queue (array))
+  (let i 0)
+  (let n (arr-len edges))
+  (while (lt i n)
+    (begin
+      (let e (index edges i))
+      (if (eq (edge-id e) start)
+        (begin
+          (let w1 (push visited start))
+          (let w2 (push result e))
+          (let w3 (push queue start)))
+        unit)
+      (let i (+ i 1))))
+  (let qi 0)
+  (while (lt qi (arr-len queue))
+    (begin
+      (let cur (index queue qi))
+      (let j 0)
+      (let m (arr-len edges))
+      (while (lt j m)
+        (begin
+          (let e (index edges j))
+          (let eid (edge-id e))
+          (let linked (if (eq (edge-supersedes e) cur) true (eq (edge-superseded-by e) cur)))
+          (if (and linked (not (arr-contains visited eid)))
+            (begin
+              (let v1 (push visited eid))
+              (let v2 (push result e))
+              (let v3 (push queue eid)))
+            unit)
+          (let j (+ j 1))))
+      (let qi (+ qi 1))))
+  result)
+
+;; supersede-chain：取 start-id 起的取代关系链（双向，环路保护）。
+;; 起点档案不存在 → err R_NOT_FOUND；目录读失败 → err。
+(fn recall-supersede-chain (dir: string) (start-id: string) -> (result (array SupersedeEdge) string)
+  (begin
+    (let edges (collect-edges dir))
+    (if (is-ok edges)
+      (begin
+        (let chain (chain-from (unwrap edges) start-id))
+        (if (lt 0 (arr-len chain))
+          (ok chain)
+          (err "R_NOT_FOUND")))
+      (err (unwrap-err edges)))))

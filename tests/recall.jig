@@ -95,3 +95,126 @@
     (let r (recall-ask "absent.jig"))
     (assert-eq (is-ok r) false)
     (assert-eq (unwrap-err r) "R_READ_FAIL")))
+
+;; ---- P2 跨档案用例：三份档案放 tasks/ 子目录，每用例独立 MemFS ----
+
+;; t1 旧草案：被 t2 取代。
+(fn doc-t1 () -> string
+  (join "\n" (array
+    "---"
+    "id: t1"
+    "title: 检索原语草案"
+    "superseded_by: t2"
+    "---")))
+
+;; t2 实现版：取代 t1，含 decision / failures / preferences。
+(fn doc-t2 () -> string
+  (join "\n" (array
+    "---"
+    "id: t2"
+    "title: 检索原语实现"
+    "supersedes: t1"
+    "supersede_reason: 草案被实现版取代"
+    "decision:"
+    "  decision: 选用结构化字段解析"
+    "  reason: 纯 Jig 零新内置原语"
+    "  alternatives: 正文小节切分"
+    "failures:"
+    "  - method: 正文小节切分"
+    "    reason: 解析器不支持小节切分"
+    "    file: lib/recall.jig"
+    "preferences:"
+    "  - topic: 知识库"
+    "    note: 确定性优先"
+    "    case: query-playbook.md"
+    "---")))
+
+;; t3 另一主题，不命中检索词。
+(fn doc-t3 () -> string
+  (join "\n" (array
+    "---"
+    "id: t3"
+    "title: 离线打包方案"
+    "---")))
+
+(fn seed-tasks () -> unit
+  (begin
+    (let w1 (write-file "tasks/t1.md" (doc-t1)))
+    (let w2 (write-file "tasks/t2.md" (doc-t2)))
+    (let w3 (write-file "tasks/t3.md" (doc-t3)))
+    unit))
+
+(test inspect-decision
+  (begin
+    (let w (write-file "tasks/t2.md" (doc-t2)))
+    (let r (recall-inspect "tasks/t2.md"))
+    (assert-eq (is-ok r) true)
+    (let d (unwrap r))
+    (assert-eq (. decision d) "选用结构化字段解析")
+    (assert-eq (. reason d) "纯 Jig 零新内置原语")
+    (assert-eq (. alternatives d) "正文小节切分")))
+
+(test experiments-failures
+  (begin
+    (let w (write-file "tasks/t2.md" (doc-t2)))
+    (let r (recall-experiments "tasks/t2.md"))
+    (assert-eq (is-ok r) true)
+    (let rows (unwrap r))
+    (assert-eq (arr-len rows) 1)
+    (let f (index rows 0))
+    (assert-eq (. method f) "正文小节切分")
+    (assert-eq (. file f) "lib/recall.jig")))
+
+(test preference-rows
+  (begin
+    (let w (write-file "tasks/t2.md" (doc-t2)))
+    (let r (recall-preference "tasks/t2.md"))
+    (assert-eq (is-ok r) true)
+    (let rows (unwrap r))
+    (assert-eq (arr-len rows) 1)
+    (let p (index rows 0))
+    (assert-eq (. topic p) "知识库")
+    (assert-eq (. case p) "query-playbook.md")))
+
+(test supersede-edge
+  (begin
+    (let w (write-file "tasks/t2.md" (doc-t2)))
+    (let r (recall-supersede "tasks/t2.md"))
+    (assert-eq (is-ok r) true)
+    (let e (unwrap r))
+    (assert-eq (. id e) "t2")
+    (assert-eq (. supersedes e) "t1")
+    (assert-eq (. reason e) "草案被实现版取代")))
+
+(test quote-keyword
+  (begin
+    (let s (seed-tasks))
+    (let r (recall-quote "tasks" (array "检索")))
+    (assert-eq (is-ok r) true)
+    (let hits (unwrap r))
+    (assert-eq (arr-len hits) 2)
+    (let first (index hits 0))
+    (assert-eq (. field first) "title")))
+
+(test restore-check-found
+  (begin
+    (let s (seed-tasks))
+    (let r (recall-restore-check "tasks" "t1"))
+    (assert-eq (is-ok r) true)
+    (let e (unwrap r))
+    (assert-eq (. id e) "t2")))
+
+(test supersede-chain
+  (begin
+    (let s (seed-tasks))
+    (let r (recall-supersede-chain "tasks" "t1"))
+    (assert-eq (is-ok r) true)
+    (let chain (unwrap r))
+    (assert-eq (arr-len chain) 2)))
+
+(test chain-not-found
+  (begin
+    (let s (seed-tasks))
+    (let r (recall-supersede-chain "tasks" "t99"))
+    (assert-eq (is-ok r) false)
+    (assert-eq (unwrap-err r) "R_NOT_FOUND")))
