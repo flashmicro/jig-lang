@@ -102,7 +102,7 @@ python3 src/run.py [--image] <镜像.jigimg> [参数]    # 载入镜像执行
 - `fmt.jig`：数值定点格式化（fmt-fixed/pct/as-float）。
 - `json.jig`：JSON 缩进输出（dumps/pretty）。
 - `float-math.jig`：纯 Jig 浮点数学（sin/cos/sqrt/atan/acos/atan2 等，泰勒展开，零 FFI）。
-- `recall.jig`：主库档案上下文检索（只读）。单档案：`recall-ask` 进展摘要、`recall-history` 变更时间线、`recall-verify` 验收核对表、`recall-inspect` 决策链、`recall-experiments` 失败记录、`recall-preference` 偏好条目、`recall-supersede` 取代边；跨档案：`recall-quote` 关键词原话召回（按命中强度降序）、`recall-restore-check` 查取代旧条目的新条目、`recall-supersede-chain` 取代关系链（双向、环路保护）。读不到/解析失败返回结构化错误码，缺段/无命中返回空数组或空边。
+- `recall.jig`：主库档案上下文检索（只读）。单档案：`recall-ask` 进展摘要、`recall-history` 变更时间线、`recall-verify` 验收核对表、`recall-inspect` 决策链、`recall-experiments` 失败记录、`recall-preference` 偏好条目、`recall-supersede` 取代边；跨档案：`recall-quote` 关键词原话召回（frontmatter 标量 + 嵌套列表行内字段，按字段权重加权计分降序）、`recall-restore-check` 查取代旧条目的新条目、`recall-supersede-chain` 取代关系链（双向、环路保护）。读不到/解析失败返回结构化错误码，缺段/无命中返回空数组或空边。
 
 ## 明确放弃
 

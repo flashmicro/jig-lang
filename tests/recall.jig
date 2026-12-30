@@ -218,3 +218,27 @@
     (let r (recall-supersede-chain "tasks" "t99"))
     (assert-eq (is-ok r) false)
     (assert-eq (unwrap-err r) "R_NOT_FOUND")))
+
+;; t4：同词同时命中高权重 title 与嵌套列表行内字段，验证权重排序与列表展开。
+(fn doc-t4 () -> string
+  (join "\n" (array
+    "---"
+    "id: t4"
+    "title: 离线打包清单"
+    "history:"
+    "  - change: 打包方案讨论"
+    "    reason: 对齐依赖闭合"
+    "---")))
+
+(test quote-weight-and-nested
+  (begin
+    (let w (write-file "tasks/t4.md" (doc-t4)))
+    (let r (recall-quote "tasks" (array "打包")))
+    (assert-eq (is-ok r) true)
+    (let hits (unwrap r))
+    (assert-eq (arr-len hits) 2)
+    (let top (index hits 0))
+    (assert-eq (. field top) "title")
+    (assert-eq (. score top) 3)
+    (let second (index hits 1))
+    (assert-eq (. field second) "history.change")))

@@ -249,6 +249,13 @@
 (fn is-archive (name: string) -> bool
   (if (str-ends-with name ".jig") true (str-ends-with name ".md")))
 
+;; 字段权重：标题/决策/需求类权重最高，标识/条目名类次之，其余与正文最低。
+;; score = 命中关键词数 × 字段权重，使高语义字段在召回排序中优先。
+(fn field-weight (key: string) -> int
+  (if (or (eq key "title") (eq key "decision") (eq key "requirement")) 3
+    (if (or (eq key "id") (eq key "criterion") (eq key "method") (eq key "topic") (eq key "alternatives")) 2
+      1)))
+
 ;; 把若干数组拍平成一维（跨档案逐文件收集 hit 后用）。
 (fn flatten (groups: any) -> any
   (let out (array))
@@ -378,7 +385,29 @@
         (ok out))
       (err "R_READ_FAIL"))))
 
+;; 一行映射内标量字段的命中，追加到 out；field 记为 `段前缀.字段名`。
+(fn hits-of-row (path: string) (doc-id: string) (prefix: string) (row: any) (kws: any) (out: any) -> unit
+  (let keys (map-keys row))
+  (let i 0)
+  (let n (arr-len keys))
+  (while (lt i n)
+    (begin
+      (let key (index keys i))
+      (let v (map-get row key))
+      (if (eq (json-kind v) "str")
+        (begin
+          (let text (to-string v))
+          (let hits (text-hit text kws))
+          (let score (* hits (field-weight key)))
+          (if (lt 0 score)
+            (let w (push out (QuoteHit doc-id path (concat (concat prefix ".") key) text score)))
+            unit))
+        unit)
+      (let i (+ i 1)))))
+
 ;; 单档案 fields 中所有标量字段对关键词的命中；逐字段产出 QuoteHit。
+;; 嵌套列表（history/verify/failures/preferences 等）逐行展开检索行内标量字段。
+;; score = 命中关键词数 × 字段权重（field-weight）。
 (fn hits-of-file (path: string) (fields: any) (kws: any) -> any
   (let keys (map-keys fields))
   (let out (array))
@@ -391,11 +420,20 @@
       (if (eq (json-kind v) "str")
         (begin
           (let text (to-string v))
-          (let score (text-hit text kws))
+          (let hits (text-hit text kws))
+          (let score (* hits (field-weight key)))
           (if (lt 0 score)
             (let w (push out (QuoteHit (field-str fields "id") path key text score)))
             unit))
-        unit)
+        (if (is-array v)
+          (begin
+            (let j 0)
+            (let jn (arr-len v))
+            (while (lt j jn)
+              (begin
+                (hits-of-row path (field-str fields "id") key (index v j) kws out)
+                (let j (+ j 1)))))
+          unit))
       (let i (+ i 1))))
   out)
 
