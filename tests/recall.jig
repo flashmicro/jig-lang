@@ -242,3 +242,26 @@
     (assert-eq (. score top) 3)
     (let second (index hits 1))
     (assert-eq (. field second) "history.change")))
+
+;; t5：正文 markdown 小节召回（关键词只出现在某一小节正文，不在 frontmatter）。
+(fn doc-t5 () -> string
+  (join "\n" (array
+    "---"
+    "id: t5"
+    "title: 部署记录"
+    "---"
+    "## 背景"
+    "本次讨论灰度发布的约束条件。"
+    "## 方案"
+    "采用离线包一次性安装，依赖闭合。")))
+
+(test quote-body-section
+  (begin
+    (let w (write-file "tasks/t5.md" (doc-t5)))
+    (let r (recall-quote "tasks" (array "灰度")))
+    (assert-eq (is-ok r) true)
+    (let hits (unwrap r))
+    (assert-eq (arr-len hits) 1)
+    (let hit (index hits 0))
+    (assert-eq (. field hit) "## 背景")
+    (assert-eq (str-contains (. snippet hit) "灰度发布") true)))

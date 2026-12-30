@@ -83,6 +83,11 @@
   (snippet: string)
   (score: int))
 
+;; 正文小节（内部结构：标题 + 小节正文，供 body 段落召回切分）。
+(struct Section
+  (title: string)
+  (text: string))
+
 ;; ---- 内部辅助 ----
 
 ;; 从 frontmatter map 取字符串字段；缺键/空值归一为 ""。
@@ -255,6 +260,59 @@
   (if (or (eq key "title") (eq key "decision") (eq key "requirement")) 3
     (if (or (eq key "id") (eq key "criterion") (eq key "method") (eq key "topic") (eq key "alternatives")) 2
       1)))
+
+;; Section 字段窄化辅助（遍历小节用）。
+(fn section-title (s: Section) -> string (. title s))
+(fn section-text (s: Section) -> string (. text s))
+
+;; 按 markdown 标题行（trim 后以 # 开头）把正文切成小节；首标题前内容归 "(body)"。
+;; 空正文返回空数组。
+(fn split-sections (body: string) -> any
+  (let lines (str-lines body))
+  (let sections (array))
+  (let cur-title "(body)")
+  (let cur-lines (array))
+  (let i 0)
+  (let n (arr-len lines))
+  (while (lt i n)
+    (begin
+      (let line (index lines i))
+      (if (str-starts-with (str-trim line) "#")
+        (begin
+          (if (lt 0 (arr-len cur-lines))
+            (let w (push sections (Section cur-title (join "\n" cur-lines))))
+            unit)
+          (let cur-title (str-trim line))
+          (let cur-lines (array))
+          unit)
+        (begin
+          (if (not (eq (str-trim line) ""))
+            (let w (push cur-lines (str-trim line)))
+            unit)
+          unit))
+      (let i (+ i 1))))
+  (if (lt 0 (arr-len cur-lines))
+    (let w (push sections (Section cur-title (join "\n" cur-lines))))
+    unit)
+  sections)
+
+;; 正文小节命中：逐小节匹配关键词，score 为命中词数（正文低权重，不再乘字段权重表）。
+(fn hits-of-body (path: string) (doc-id: string) (body: any) (kws: any) -> any
+  (let text-body (if (eq body unit) "" (to-string body)))
+  (let secs (split-sections text-body))
+  (let out (array))
+  (let i 0)
+  (let n (arr-len secs))
+  (while (lt i n)
+    (begin
+      (let sec (index secs i))
+      (let text (section-text sec))
+      (let hits (text-hit text kws))
+      (if (lt 0 hits)
+        (let w (push out (QuoteHit doc-id path (section-title sec) text hits)))
+        unit)
+      (let i (+ i 1))))
+  out)
 
 ;; 把若干数组拍平成一维（跨档案逐文件收集 hit 后用）。
 (fn flatten (groups: any) -> any
@@ -459,8 +517,9 @@
       (err (unwrap-err names)))))
 
 ;; quote：跨档案关键词原话召回。
-;; 扫 dir 下档案，对 frontmatter 标量字段做 OR 包含匹配；返回命中字段片段，
-;; 按命中关键词数 score 降序。目录读失败 → err；无命中返回 ok 空数组。
+;; 扫 dir 下档案：frontmatter 标量 + 嵌套列表行内字段 + body 正文小节均纳入匹配；
+;; 返回命中片段，按 score 降序（字段权重见 field-weight，正文小节权重 1）。
+;; 目录读失败 → err；无命中返回 ok 空数组。
 (fn recall-quote (dir: string) (kws: any) -> (result (array QuoteHit) string)
   (begin
     (let names (archive-names dir))
@@ -473,9 +532,19 @@
         (while (lt i n)
           (begin
             (let name (index files i))
-            (let f (load-fields (path-join (array dir name))))
-            (if (is-ok f)
-              (let w (push groups (hits-of-file name (unwrap f) kws)))
+            (let rf (read-file (path-join (array dir name))))
+            (if (is-ok rf)
+              (begin
+                (let yf (yaml-frontmatter (unwrap rf)))
+                (if (is-ok yf)
+                  (begin
+                    (let doc (unwrap yf))
+                    (let fields (map-get doc "fields"))
+                    (let body (map-get doc "body"))
+                    (let w1 (push groups (hits-of-file name fields kws)))
+                    (let w2 (push groups (hits-of-body name (field-str fields "id") body kws)))
+                    unit)
+                  unit))
               unit)
             (let i (+ i 1))))
         (ok (sort-hits-desc (flatten groups))))
