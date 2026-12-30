@@ -8,7 +8,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | `src/` | 编译器全链路：解析 → 签名检查 → facts dump → 字节码生成 → VM 解释器 → 多文件链接 → CLI / 执行入口 → 代码镜像序列化；含可注入 FS 后端（宿主 / 内存测试隔离） |
-| `lib/` | 通用标准库：`math` / `string` / `array` / `map` / `fmt` / `json` / `float-math` |
+| `lib/` | 通用标准库：`math` / `string` / `array` / `map` / `fmt` / `json` / `float-math` / `recall` |
 | `jig` | 短命令包装器：分发到 `src/run.py` / `src/cli.py`，可软链进 PATH |
 | `tests/` | 测试套件：`(test ...)` 用例 + 镜像往返 Python 回归，`run.py --test` 逐条独立 VM 运行 |
 | `.github/workflows/` | CI：导入检查、静态 0 诊断、测试套件全绿 |
@@ -102,6 +102,7 @@ python3 src/run.py [--image] <镜像.jigimg> [参数]    # 载入镜像执行
 - `fmt.jig`：数值定点格式化（fmt-fixed/pct/as-float）。
 - `json.jig`：JSON 缩进输出（dumps/pretty）。
 - `float-math.jig`：纯 Jig 浮点数学（sin/cos/sqrt/atan/acos/atan2 等，泰勒展开，零 FFI）。
+- `recall.jig`：主库档案上下文检索（P1 纯字段解析）：`recall-ask` 查任务进展摘要、`recall-history` 取变更时间线、`recall-verify` 取验收核对表；读不到/解析失败返回结构化错误码，缺段返回空数组。
 
 ## 明确放弃
 

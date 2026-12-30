@@ -1,0 +1,155 @@
+;; lib/recall.jig 主库上下文检索原语（P1：纯字段解析，只读不写库）
+;;
+;; 对应 knowledge/query-playbook.md 的三类纯字段检索：
+;;   recall-ask      查单任务当前进展与落地文件
+;;   recall-history  取某任务全部变更记录（时间线，按档案顺序）
+;;   recall-verify   取某任务验收核对表
+;;
+;; 设计约束（对齐现有语言）：
+;;   - 失败走 result：ok v / err e；err 载荷为结构化错误码，不抛异常冒泡。
+;;   - 检索不命中 ≠ 错误：档案缺某段返回 ok 空数组/空串，区别于读取/解析失败。
+;;   - 只解析 frontmatter 已结构化字段；正文小节切分、关键词匹配留给 P2。
+;;   - 零第三方依赖；仅用内置文件/YAML/map/array 原语 + json.jig 的类型判定。
+
+(needs fs-read)
+(import "json.jig")
+
+;; ---- 载荷结构 ----
+
+;; 一条变更记录（对应动作 history）
+(struct HistoryEntry
+  (date: string)
+  (change: string)
+  (reason: string)
+  (before: string)
+  (after: string))
+
+;; 一条验收核对（对应动作 verify）
+(struct VerifyRow
+  (criterion: string)
+  (result: string)
+  (evidence: string)
+  (status: string))
+
+;; 档案摘要（对应动作 ask 进展）
+(struct TaskSummary
+  (id: string)
+  (title: string)
+  (status: string)
+  (updated: string)
+  (next: string)
+  (files: any))
+
+;; ---- 内部辅助 ----
+
+;; 从 frontmatter map 取字符串字段；缺键/空值归一为 ""。
+;; 取出的 any 先 map-has 判断，再 to-string 窄化；unit 空值纠正为空串。
+(fn field-str (f: any) (key: string) -> string
+  (if (map-has f key)
+    (begin
+      (let v (map-get f key))
+      (if (eq v unit) "" (to-string v)))
+    ""))
+
+;; 判断 any 值是否为数组（VM 数组即 list；类型判定走 json.jig 的 json-kind）。
+(fn is-array (v: any) -> bool
+  (eq (json-kind v) "arr"))
+
+;; 取某段列表（history/verify）；缺键或非列表返回空数组。
+(fn field-rows (f: any) (key: string) -> any
+  (if (map-has f key)
+    (begin
+      (let v (map-get f key))
+      (if (is-array v) v (array)))
+    (array)))
+
+;; 把一行映射解析成 HistoryEntry；行非映射时按空串兜底。
+(fn entry-of (row: any) -> HistoryEntry
+  (HistoryEntry
+    (field-str row "date")
+    (field-str row "change")
+    (field-str row "reason")
+    (field-str row "before")
+    (field-str row "after")))
+
+;; 把一行映射解析成 VerifyRow；status 缺省记 "pending"（待验证，不得当 pass）。
+(fn verify-of (row: any) -> VerifyRow
+  (let status (field-str row "status"))
+  (VerifyRow
+    (field-str row "criterion")
+    (field-str row "result")
+    (field-str row "evidence")
+    (if (eq status "") "pending" status)))
+
+;; 读档案全文并解析 frontmatter；返回 fields map。
+;; 读取失败 → err R_READ_FAIL；解析失败 → err R_PARSE_FAIL。
+;; 注：yaml-frontmatter 返回 {fields: 字段map, body: 正文}，这里再解一层取 fields。
+(fn load-fields (path: string) -> (result map string)
+  (begin
+    (let rf (read-file path))
+    (if (is-ok rf)
+      (begin
+        (let txt (unwrap rf))
+        (let yf (yaml-frontmatter txt))
+        (if (is-ok yf)
+          (ok (map-get (unwrap yf) "fields"))
+          (err "R_PARSE_FAIL")))
+      (err "R_READ_FAIL"))))
+
+;; ---- 对外原语 ----
+
+;; ask：查单任务当前进展与落地文件。
+;; 输入：档案文件路径；返回 ok(TaskSummary)。读不到/解析失败 → err。
+(fn recall-ask (path: string) -> (result TaskSummary string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (begin
+        (let fields (unwrap f))
+        (let files (if (map-has fields "files") (map-get fields "files") (array)))
+        (ok (TaskSummary
+              (field-str fields "id")
+              (field-str fields "title")
+              (field-str fields "status")
+              (field-str fields "updated")
+              (field-str fields "next")
+              files)))
+      (err (unwrap-err f)))))
+
+;; history：取某任务全部变更记录，按档案顺序（时间线）。
+;; 缺 history 段返回 ok 空数组。
+(fn recall-history (path: string) -> (result (array HistoryEntry) string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (begin
+        (let fields (unwrap f))
+        (let rows (field-rows fields "history"))
+        (let out (array))
+        (let i 0)
+        (let n (arr-len rows))
+        (while (lt i n)
+          (begin
+            (let w (push out (entry-of (index rows i))))
+            (let i (+ i 1))))
+        (ok out))
+      (err (unwrap-err f)))))
+
+;; verify：取某任务验收核对表。
+;; status 为 pending 的行即待验证项，调用侧不得当作 pass。缺 verify 段返回 ok 空数组。
+(fn recall-verify (path: string) -> (result (array VerifyRow) string)
+  (begin
+    (let f (load-fields path))
+    (if (is-ok f)
+      (begin
+        (let fields (unwrap f))
+        (let rows (field-rows fields "verify"))
+        (let out (array))
+        (let i 0)
+        (let n (arr-len rows))
+        (while (lt i n)
+          (begin
+            (let w (push out (verify-of (index rows i))))
+            (let i (+ i 1))))
+        (ok out))
+      (err (unwrap-err f)))))

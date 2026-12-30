@@ -1,0 +1,97 @@
+(needs fs-read fs-write)
+(import "../lib/recall.jig")
+
+;; 样例档案：含 history 两条、verify 两条（一条 pass、一条 pending）、基本信息字段。
+;; 语言字符串字面量不支持源码内真实换行，多行 YAML 用 join "\n" 拼数组构造。
+(fn sample-doc () -> string
+  (join "\n" (array
+    "---"
+    "id: task-20261230-001"
+    "title: 检索原语"
+    "status: active"
+    "updated:"
+    "next: 补关键词匹配"
+    "files:"
+    "  - lib/recall.jig"
+    "history:"
+    "  - date: 2026-12-29"
+    "    change: 定接口草案"
+    "    reason: 对齐 playbook"
+    "    before: 无"
+    "    after: 草案"
+    "  - date: 2026-12-30"
+    "    change: 实现纯字段解析"
+    "    reason: P1 落地"
+    "    before: 草案"
+    "    after: 可跑"
+    "verify:"
+    "  - criterion: history 可逐条解析"
+    "    result: 已实现"
+    "    evidence: recall.jig"
+    "    status: pass"
+    "  - criterion: 关键词匹配"
+    "    result: 未做"
+    "    evidence:"
+    "    status: pending"
+    "---")))
+
+(test ask-summary
+  (begin
+    (let w (write-file "task-a.jig" (sample-doc)))
+    (assert-eq (is-ok w) true)
+    (let r (recall-ask "task-a.jig"))
+    (assert-eq (is-ok r) true)
+    (let s (unwrap r))
+    (assert-eq (. id s) "task-20261230-001")
+    (assert-eq (. title s) "检索原语")
+    (assert-eq (. status s) "active")
+    (assert-eq (. next s) "补关键词匹配")
+    (assert-eq (. updated s) "")))
+
+(test history-entries
+  (begin
+    (let w (write-file "task-b.jig" (sample-doc)))
+    (assert-eq (is-ok w) true)
+    (let r (recall-history "task-b.jig"))
+    (assert-eq (is-ok r) true)
+    (let rows (unwrap r))
+    (assert-eq (arr-len rows) 2)
+    (let first (index rows 0))
+    (assert-eq (. date first) "2026-12-29")
+    (assert-eq (. change first) "定接口草案")
+    (assert-eq (. before first) "无")
+    (let second (index rows 1))
+    (assert-eq (. after second) "可跑")))
+
+(test verify-rows
+  (begin
+    (let w (write-file "task-c.jig" (sample-doc)))
+    (assert-eq (is-ok w) true)
+    (let r (recall-verify "task-c.jig"))
+    (assert-eq (is-ok r) true)
+    (let rows (unwrap r))
+    (assert-eq (arr-len rows) 2)
+    (let pass (index rows 0))
+    (assert-eq (. status pass) "pass")
+    (assert-eq (. criterion pass) "history 可逐条解析")
+    (let pending (index rows 1))
+    (assert-eq (. status pending) "pending")
+    (assert-eq (. evidence pending) "")))
+
+(test missing-sections-empty
+  (begin
+    (let w (write-file "task-d.jig"
+      (join "\n" (array "---" "status: active" "title: 空档案" "---"))))
+    (assert-eq (is-ok w) true)
+    (let h (recall-history "task-d.jig"))
+    (assert-eq (is-ok h) true)
+    (assert-eq (arr-len (unwrap h)) 0)
+    (let v (recall-verify "task-d.jig"))
+    (assert-eq (is-ok v) true)
+    (assert-eq (arr-len (unwrap v)) 0)))
+
+(test missing-file-err
+  (begin
+    (let r (recall-ask "absent.jig"))
+    (assert-eq (is-ok r) false)
+    (assert-eq (unwrap-err r) "R_READ_FAIL")))
